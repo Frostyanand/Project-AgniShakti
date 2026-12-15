@@ -617,6 +617,14 @@ export default function LandingPage() {
                 </Link>
               </>
             )}
+            <a
+              href="https://github.com/Frostyanand"
+              target="_blank"
+              rel="noreferrer"
+              className="hover:text-white transition-colors"
+            >
+              Built by Frostyanand
+            </a>
             <span>&copy; {new Date().getFullYear()} AgniShakti</span>
           </div>
         </div>
