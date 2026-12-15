@@ -1,0 +1,15 @@
+node_modules/
+.next/
+.git/
+fire-smoke_Training/
+src/ai_backend/
+config/
+scripts/
+*.exe
+*.pt
+*.onnx
+*.engine
+*.mp4
+*.zip
+*-firebase-adminsdk-*.json
+.env*

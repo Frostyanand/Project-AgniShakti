@@ -51,8 +51,8 @@ AgniShakti operates in two modes depending on where it runs:
 
 ### One-Step Setup
 ```bat
-git clone https://github.com/Shudhanshu9122/AGNISHAKTI-.git
-cd AGNISHAKTI-
+git clone https://github.com/Frostyanand/Project-AgniShakti.git
+cd Project-AgniShakti
 setup.bat
 ```
 

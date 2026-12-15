@@ -13,5 +13,5 @@ export function isMarketingOnlyMode() {
 }
 
 export function getGithubRepoUrl() {
-  return process.env.NEXT_PUBLIC_GITHUB_URL || "https://github.com/Shudhanshu9122/AGNISHAKTI-";
+  return process.env.NEXT_PUBLIC_GITHUB_URL || "https://github.com/Frostyanand/Project-AgniShakti";
 }
