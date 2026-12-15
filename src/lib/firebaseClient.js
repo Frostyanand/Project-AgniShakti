@@ -1,42 +1,47 @@
-// src/lib/firebaseClient.js
-
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
-// You can also import getAnalytics if you need it
-// import { getAnalytics } from "firebase/analytics";
 
-// This config object securely reads the values from your .env.local file
-const firebaseConfig = {
+const envFirebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
   authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
   projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
   storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
   messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
   appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
-  measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID
+  measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID,
 };
 
-// Initialize Firebase for the client with basic safety checks
-let app;
-try {
-  const missingKeys = Object.entries(firebaseConfig)
-    .filter(([_, value]) => !value)
-    .map(([key]) => key);
+let app = null;
+let auth = null;
+let googleProvider = null;
 
-  if (missingKeys.length > 0) {
-    console.warn(
-      `Firebase config is missing keys: ${missingKeys.join(", ")}. Add them to .env.local.`
-    );
+export function initClientFirebase(customConfig = null) {
+  const cfg = customConfig && customConfig.apiKey && customConfig.projectId ? customConfig : envFirebaseConfig;
+  if (!cfg?.apiKey || !cfg?.projectId) return { app: null, auth: null, googleProvider: null };
+
+  try {
+    if (!getApps().length) {
+      app = initializeApp(cfg);
+    } else {
+      app = getApps()[0];
+      // If a user uploaded a different Firebase project config dynamically, create a named/reloaded instance cleanly
+      if (customConfig && app.options?.projectId !== cfg.projectId) {
+        const existingNamed = getApps().find((a) => a.name === `org-${cfg.projectId}`);
+        app = existingNamed || initializeApp(cfg, `org-${cfg.projectId}`);
+      }
+    }
+    auth = getAuth(app);
+    googleProvider = new GoogleAuthProvider();
+  } catch (error) {
+    console.error("Failed to initialize Firebase client:", error);
   }
-
-  app = !getApps().length ? initializeApp(firebaseConfig) : getApps()[0];
-  // Client logs show in browser; during dev, some may mirror to terminal
-  console.log("Firebase client initialized successfully");
-} catch (error) {
-  console.error("Failed to initialize Firebase client:", error);
+  return { app, auth, googleProvider };
 }
-const auth = getAuth(app);
-const googleProvider = new GoogleAuthProvider();
-// const analytics = getAnalytics(app);
+
+initClientFirebase();
+
+export function getClientAuth() {
+  return auth;
+}
 
 export { app, auth, googleProvider };

@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { apiFetch } from '@/lib/apiFetch';
 
 /**
  * AlertCountdownModal — Urgent 30-second Owner Interrupt before Fire Station dispatch
@@ -30,7 +31,7 @@ export default function AlertCountdownModal({
       }
       setVerifying(true);
       try {
-        const res = await fetch('/api/houses/verify-password', {
+        const res = await apiFetch('/api/houses/verify-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

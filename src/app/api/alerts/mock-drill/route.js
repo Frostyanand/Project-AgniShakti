@@ -3,15 +3,24 @@ import { createPendingAlert, confirmAndSendAlerts } from "@/app/backend";
 
 export async function POST(req) {
   try {
-    const { houseId, cameraId, className = "fire", immediate = false } = await req.json();
+    const {
+      houseId,
+      cameraId,
+      className = "fire",
+      confidence = 0.99,
+      bbox = [180, 120, 460, 380],
+      imageId: explicitImageId = null,
+      imageBase64 = null,
+      immediate = false,
+    } = await req.json();
+
     if (!houseId) {
       return NextResponse.json({ success: false, message: "houseId is required for mock drill" }, { status: 400 });
     }
 
-    // Attempt to pull latest snapshot from Python AI backend if available, else fallback to sample fire frame
-    let imageId = null;
-    const pythonUrl = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
-    if (cameraId) {
+    let imageId = explicitImageId || null;
+    if (!imageId && !imageBase64 && cameraId) {
+      const pythonUrl = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
       try {
         const res = await fetch(`${pythonUrl}/latest_snapshot/${encodeURIComponent(cameraId)}`, {
           signal: AbortSignal.timeout(2500),
@@ -29,10 +38,11 @@ export async function POST(req) {
       cameraId: cameraId || `drill_${houseId}`,
       houseId,
       className,
-      confidence: 0.99,
-      bbox: [180, 120, 460, 380],
+      confidence,
+      bbox,
       timestamp: new Date().toISOString(),
       imageId,
+      imageBase64,
       isMockDrill: true,
     });
 

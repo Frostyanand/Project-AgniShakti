@@ -14,3 +14,4 @@ scikit-learn
 python-dotenv
 python-multipart
 dill
+gdown

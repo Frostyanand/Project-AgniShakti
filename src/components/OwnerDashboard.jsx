@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { apiFetch } from '@/lib/apiFetch';
 import { getDashboardPathForRole, normalizeRole } from '@/lib/roles';
 import BrandMark from '@/components/BrandMark';
 import LocationPicker from '@/components/LocationPicker';
@@ -36,7 +37,7 @@ const PYTHON_API_URL = process.env.NEXT_PUBLIC_PYTHON_API_URL || 'http://127.0.0
 
 const NAV_ITEMS = [
   { id: 'cameras', label: 'Live Cameras', icon: Camera },
-  { id: 'properties', label: 'Properties', icon: Building2 },
+  { id: 'properties', label: 'My Property', icon: Building2 },
   { id: 'diagnostics', label: 'Video Diagnostics', icon: FileVideo },
   { id: 'drill', label: 'Mock Drill', icon: Radio },
   { id: 'incidents', label: 'Incident Log', icon: Bell },
@@ -121,7 +122,7 @@ export default function OwnerDashboard({ email }) {
 
   const fetchHouses = useCallback(async () => {
     if (!email) return [];
-    const res = await fetch(`/api/houses?ownerEmail=${encodeURIComponent(email)}`);
+    const res = await apiFetch(`/api/houses?ownerEmail=${encodeURIComponent(email)}`);
     if (!res.ok) return [];
     const data = await res.json();
     const list = data.houses || [];
@@ -131,7 +132,7 @@ export default function OwnerDashboard({ email }) {
 
   const fetchCameras = useCallback(async () => {
     if (!email) return [];
-    const res = await fetch(`/api/cameras?ownerEmail=${encodeURIComponent(email)}`);
+    const res = await apiFetch(`/api/cameras?ownerEmail=${encodeURIComponent(email)}`);
     if (!res.ok) return [];
     const data = await res.json();
     const list = data.cameras || [];
@@ -141,7 +142,7 @@ export default function OwnerDashboard({ email }) {
 
   const checkAiHealth = useCallback(async () => {
     try {
-      const res = await fetch(`${PYTHON_API_URL}/`, { signal: AbortSignal.timeout(2500) });
+      const res = await fetch(`${PYTHON_API_URL}/health`, { signal: AbortSignal.timeout(2500) });
       setAiOnline(res.ok);
     } catch {
       setAiOnline(false);
@@ -167,7 +168,7 @@ export default function OwnerDashboard({ email }) {
           setTimeout(async () => {
             setActiveAlert(null);
             try {
-              await fetch('/api/alerts/confirm-and-send', {
+              await apiFetch('/api/alerts/confirm-and-send', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ alertId: alertData.alertId }),
@@ -187,7 +188,7 @@ export default function OwnerDashboard({ email }) {
   const pollAlerts = useCallback(async () => {
     if (!email) return;
     try {
-      const res = await fetch(`/api/alerts?ownerEmail=${encodeURIComponent(email)}`);
+      const res = await apiFetch(`/api/alerts?ownerEmail=${encodeURIComponent(email)}`);
       if (!res.ok) return;
       const data = await res.json();
       const currentAlerts = data.alerts || [];
@@ -239,7 +240,7 @@ export default function OwnerDashboard({ email }) {
 
     const init = async () => {
       try {
-        const loginRes = await fetch('/api/auth/login', {
+        const loginRes = await apiFetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email }),
@@ -247,7 +248,7 @@ export default function OwnerDashboard({ email }) {
 
         let profile = null;
         if (loginRes.status === 404) {
-          const regRes = await fetch('/api/auth/register', {
+          const regRes = await apiFetch('/api/auth/register', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -302,7 +303,7 @@ export default function OwnerDashboard({ email }) {
     setAlertCountdown(0);
 
     try {
-      await fetch('/api/alerts/cancel', {
+      await apiFetch('/api/alerts/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ alertId: targetId, userEmail: email }),
@@ -322,7 +323,7 @@ export default function OwnerDashboard({ email }) {
     }
     setSubmittingHouse(true);
     try {
-      const res = await fetch('/api/houses', {
+      const res = await apiFetch('/api/houses', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -352,7 +353,7 @@ export default function OwnerDashboard({ email }) {
       if (editHouseForm.monitorPassword.trim()) {
         updates.monitorPassword = editHouseForm.monitorPassword.trim();
       }
-      const res = await fetch(`/api/houses/${editingHouse.houseId}`, {
+      const res = await apiFetch(`/api/houses/${editingHouse.houseId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
@@ -369,7 +370,7 @@ export default function OwnerDashboard({ email }) {
   const handleDeleteHouse = async (houseId) => {
     if (!window.confirm('Delete this property and all linked cameras?')) return;
     try {
-      const res = await fetch(`/api/houses/${houseId}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/houses/${houseId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Delete failed');
       toast.success('Property removed.');
       await Promise.all([fetchHouses(), fetchCameras()]);
@@ -382,7 +383,7 @@ export default function OwnerDashboard({ email }) {
     e.preventDefault();
     setSavingWhatsapp(true);
     try {
-      const res = await fetch('/api/auth/update-whatsapp', {
+      const res = await apiFetch('/api/auth/update-whatsapp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, whatsappNumber: whatsappInput.trim() }),
@@ -427,12 +428,7 @@ export default function OwnerDashboard({ email }) {
       <aside className="lg:w-64 lg:min-h-screen bg-[#111114] border-b lg:border-b-0 lg:border-r border-zinc-800 flex flex-col justify-between shrink-0">
         <div>
           <div className="px-5 h-16 border-b border-zinc-800 flex items-center justify-between">
-            <Link href="/" className="inline-flex items-center gap-2.5 text-white">
-              <BrandMark size={24} />
-              <span className="font-mono text-xs font-semibold tracking-widest uppercase">
-                AgniShakti
-              </span>
-            </Link>
+            <BrandMark href="/" />
             <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-zinc-700 text-zinc-400">
               Owner
             </span>
@@ -518,18 +514,20 @@ export default function OwnerDashboard({ email }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowAddHouseModal(true)}
-              className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-zinc-200 text-xs font-mono uppercase tracking-wider rounded-[2px] flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" /> Add Property
-            </button>
+            {houses.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAddHouseModal(true)}
+                className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-zinc-200 text-xs font-mono uppercase tracking-wider rounded-[2px] flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" /> Set Property Location
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 if (houses.length === 0) {
-                  toast.error('Add a property before provisioning cameras.');
+                  toast.error('Set your property address before provisioning cameras.');
                   setShowAddHouseModal(true);
                   return;
                 }
@@ -554,40 +552,26 @@ export default function OwnerDashboard({ email }) {
                   <h1 className="mt-1 text-2xl font-semibold text-white">Live Camera Matrix</h1>
                 </div>
 
-                {houses.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-                      Filter Site:
-                    </span>
-                    <select
-                      value={selectedHouseFilter}
-                      onChange={(e) => setSelectedHouseFilter(e.target.value)}
-                      className="bg-[#111114] border border-zinc-800 px-3 py-1.5 text-xs text-white rounded-[2px] outline-none"
-                    >
-                      <option value="ALL">All Properties ({camerasList.length})</option>
-                      {houses.map((h) => (
-                        <option key={h.houseId} value={h.houseId}>
-                          {h.address} ({(camerasByHouse[h.houseId] || []).length})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                {houses[0] && (
+                  <p className="font-mono text-xs text-zinc-400">
+                    {houses[0].address} &bull; {camerasList.length} camera{camerasList.length === 1 ? '' : 's'}
+                  </p>
                 )}
               </div>
 
               {houses.length === 0 ? (
                 <div className="border border-zinc-800 bg-[#111114] p-12 text-center">
                   <Building2 className="w-8 h-8 text-zinc-600 mx-auto mb-3" />
-                  <h2 className="text-lg font-medium text-white">No Properties Enrolled</h2>
+                  <h2 className="text-lg font-medium text-white">Property Location Required</h2>
                   <p className="text-sm text-zinc-400 mt-1 max-w-md mx-auto">
-                    Register a building or facility with its GPS coordinates first so connected cameras and fire stations link accurately.
+                    Configure this account&apos;s property address and GPS coordinates so attached cameras escalate accurately to your organization responders.
                   </p>
                   <button
                     type="button"
                     onClick={() => setShowAddHouseModal(true)}
                     className="mt-6 px-5 py-2.5 bg-red-600 hover:bg-red-700 text-white text-xs font-mono uppercase tracking-wider rounded-[2px] inline-flex items-center gap-2"
                   >
-                    <Plus className="w-4 h-4" /> Register First Property
+                    <Plus className="w-4 h-4" /> Set Property Location
                   </button>
                 </div>
               ) : filteredCameras.length === 0 ? (
@@ -632,48 +616,52 @@ export default function OwnerDashboard({ email }) {
               <div className="flex items-end justify-between border-b border-zinc-800 pb-4">
                 <div>
                   <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-zinc-500">
-                    Protected Facilities
+                    Protected Site Profile (1 per Account)
                   </p>
-                  <h1 className="mt-1 text-2xl font-semibold text-white">Properties &amp; Sites</h1>
+                  <h1 className="mt-1 text-2xl font-semibold text-white">My Property</h1>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddHouseModal(true)}
-                  className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-mono uppercase tracking-wider rounded-[2px] flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Enroll Site
-                </button>
+                {houses.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddHouseModal(true)}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-mono uppercase tracking-wider rounded-[2px] flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Configure Property
+                  </button>
+                )}
               </div>
 
               {houses.length === 0 ? (
                 <div className="border border-zinc-800 bg-[#111114] p-12 text-center text-sm text-zinc-400">
-                  No enrolled sites yet.
+                  No property configured on this account yet.
                 </div>
               ) : (
                 <div className="border border-zinc-800 divide-y divide-zinc-800 bg-[#111114]">
-                  {houses.map((house) => {
+                  {houses.slice(0, 1).map((house) => {
                     const cams = camerasByHouse[house.houseId] || [];
                     return (
                       <div
                         key={house.houseId}
-                        className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                        className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                       >
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <div className="flex items-center gap-2.5">
                             <h3 className="text-base font-medium text-white">{house.address}</h3>
-                            {house.monitorPassword && (
+                            {house.monitorPasswordHash && (
                               <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-zinc-700 text-zinc-400">
-                                Abort PIN Set
+                                Abort PIN Active
                               </span>
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-zinc-500">
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin className="w-3 h-3 text-red-500" />
-                              {house.coords?.lat?.toFixed(4)}, {house.coords?.lng?.toFixed(4)}
-                            </span>
-                            <span>{cams.length} camera{cams.length === 1 ? '' : 's'}</span>
-                            <span>Station: {house.assignedResponderId || 'Auto-nearest'}</span>
+                            {house.coords?.lat != null && (
+                              <span className="inline-flex items-center gap-1">
+                                <MapPin className="w-3 h-3 text-red-500" />
+                                {house.coords.lat.toFixed(4)}, {house.coords.lng.toFixed(4)}
+                              </span>
+                            )}
+                            <span>{cams.length} camera{cams.length === 1 ? '' : 's'} attached</span>
+                            <span>Escalation: Organization Responders</span>
                           </div>
                         </div>
 
@@ -686,7 +674,7 @@ export default function OwnerDashboard({ email }) {
                             }}
                             className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-xs font-mono uppercase tracking-wider text-zinc-200 rounded-[2px]"
                           >
-                            View Feeds
+                            View Cameras
                           </button>
                           <button
                             type="button"
@@ -697,18 +685,10 @@ export default function OwnerDashboard({ email }) {
                                 monitorPassword: '',
                               });
                             }}
-                            className="p-2 border border-zinc-800 hover:border-zinc-600 text-zinc-400 hover:text-white rounded-[2px]"
+                            className="px-3 py-1.5 border border-zinc-800 hover:border-zinc-600 text-zinc-300 hover:text-white text-xs font-mono uppercase tracking-wider rounded-[2px] inline-flex items-center gap-1.5"
                             title="Edit Property"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteHouse(house.houseId)}
-                            className="p-2 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-400 rounded-[2px]"
-                            title="Delete Property"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Edit3 className="w-3.5 h-3.5" /> Edit
                           </button>
                         </div>
                       </div>
@@ -1025,7 +1005,7 @@ export default function OwnerDashboard({ email }) {
           alert={activeAlert}
           countdown={alertCountdown}
           houseAddress={houseMap[activeAlert.houseId]?.address}
-          hasMonitorPassword={Boolean(houseMap[activeAlert.houseId]?.monitorPassword)}
+          hasMonitorPassword={Boolean(houseMap[activeAlert.houseId]?.monitorPasswordHash || houseMap[activeAlert.houseId]?.monitorPassword)}
           onCancelConfirmed={handleCancelAlert}
         />
       )}

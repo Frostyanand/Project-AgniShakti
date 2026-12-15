@@ -1,6 +1,6 @@
 // src/backend/backend.js
 // Server-side backend helper functions for AgniShakti
-import { db } from "@/lib/firebase";
+import { db, getAdminAuth } from "@/lib/firebase";
 import admin from "firebase-admin";
 import bcrypt from "bcryptjs";
 import fs from "fs";
@@ -297,34 +297,39 @@ export async function assignRole(email, role) {
  * - Automatically calculates and assigns nearest fire station
  * - Creates document in 'houses' collection (auto-created on first write)
  */
-export async function createHouse({ ownerEmail, address, coords, monitorPassword }) {
+export async function createHouse({ ownerEmail, orgId = null, address, coords, monitorPassword }) {
   const safeEmail = normalizeEmail(ownerEmail);
-  const housesRef = db.collection("houses").doc(); // auto id
+  let resolvedOrgId = orgId;
+  if (!resolvedOrgId) {
+    const ownerSnap = await db.collection("users").doc(safeEmail).get();
+    resolvedOrgId = ownerSnap.exists ? ownerSnap.data()?.orgId || null : null;
+  }
+
+  // Enforce strict 1-property-per-user-account invariant
+  const existingSnap = await db.collection("houses").where("ownerEmail", "==", safeEmail).limit(1).get();
+  const housesRef = existingSnap.empty ? db.collection("houses").doc() : existingSnap.docs[0].ref;
   const houseId = housesRef.id;
 
   const salt = bcrypt.genSaltSync(10);
   const passwordHash = monitorPassword ? bcrypt.hashSync(monitorPassword, salt) : null;
 
-  // Automatically find nearest fire station based on house coordinates
-  let nearestFireStationId = null;
-  if (coords && coords.lat && coords.lng) {
-    const nearestStation = await findNearestFireStation(coords);
-    nearestFireStationId = nearestStation ? nearestStation.stationId : null;
-  }
-
   const payload = {
     houseId,
+    orgId: resolvedOrgId,
     ownerEmail: safeEmail,
     address: address || "",
     coords: coords || null,
-    nearestFireStationId: nearestFireStationId,
     monitoringEnabled: true,
-    monitorPasswordHash: passwordHash,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
   };
+  if (passwordHash) payload.monitorPasswordHash = passwordHash;
+  if (existingSnap.empty) {
+    payload.createdAt = admin.firestore.FieldValue.serverTimestamp();
+  }
 
-  await housesRef.set(payload);
-  return { success: true, houseId };
+  await housesRef.set(payload, { merge: true });
+  await db.collection("users").doc(safeEmail).set({ propertyId: houseId }, { merge: true });
+  return { success: true, houseId, orgId: resolvedOrgId };
 }
 
 /**
@@ -352,6 +357,11 @@ export async function getHouseById(houseId) {
 export async function updateHouse(houseId, updates = {}) {
   if (!houseId) throw new Error("houseId required");
   const safeUpdates = { ...updates, updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+  if (safeUpdates.monitorPassword) {
+    const salt = bcrypt.genSaltSync(10);
+    safeUpdates.monitorPasswordHash = bcrypt.hashSync(safeUpdates.monitorPassword, salt);
+    delete safeUpdates.monitorPassword;
+  }
   await db.collection("houses").doc(houseId).set(safeUpdates, { merge: true });
   return { success: true };
 }
@@ -577,64 +587,70 @@ export async function getProviderAssignedStations(providerEmail) {
   return data.assignedStations || [];
 }
 
+function normalizeAlertPayload(ad, docId = null) {
+  return {
+    ...(docId ? { id: docId } : {}),
+    ...ad,
+    imageUrl: ad.imageUrl || ad.firebaseImageUrl || ad.detectionImage || null,
+    detectionData: ad.detectionData || {
+      className: ad.className || "hazard",
+      confidence: Number(ad.confidence || 0),
+      bbox: ad.bbox || null,
+    },
+  };
+}
+
 /**
  * getProviderDashboardData(providerEmail)
  */
 export async function getProviderDashboardData(providerEmail) {
   const safeProviderEmail = normalizeEmail(providerEmail);
-  const stationIds = await getProviderAssignedStations(safeProviderEmail);
+  const providerDoc = await db.collection("users").doc(safeProviderEmail).get();
+  const provider = providerDoc.exists ? providerDoc.data() : null;
+  const orgId = provider?.orgId || null;
 
   const houses = [];
   const alertsByHouse = {};
 
-  if (stationIds && stationIds.length > 0) {
-    const chunkSize = 10;
-    for (let i = 0; i < stationIds.length; i += chunkSize) {
-      const chunk = stationIds.slice(i, i + chunkSize);
-      const snap = await db.collection("houses").where("nearestFireStationId", "in", chunk).get();
-      snap.forEach((d) => houses.push(d.data()));
-    }
+  if (orgId) {
+    // Organization-wide monitoring: every responder in orgId monitors ALL users & alerts in orgId
+    const [housesSnap, alertsSnap] = await Promise.all([
+      db.collection("houses").where("orgId", "==", orgId).get(),
+      db.collection("alerts").where("orgId", "==", orgId).get(),
+    ]);
 
-    const houseIds = houses.map((h) => h.houseId);
-    if (houseIds.length) {
-      for (let i = 0; i < houseIds.length; i += chunkSize) {
-        const chunk = houseIds.slice(i, i + chunkSize);
-        const alertsSnap = await db.collection("alerts")
-          .where("houseId", "in", chunk)
-          .where("status", "in", PROVIDER_VISIBLE_STATUSES)
-          .get();
-        alertsSnap.forEach((a) => {
-          const ad = a.data();
-          alertsByHouse[ad.houseId] = alertsByHouse[ad.houseId] || [];
-          alertsByHouse[ad.houseId].push(ad);
-        });
+    housesSnap.forEach((d) => houses.push(d.data()));
+    alertsSnap.forEach((a) => {
+      const ad = normalizeAlertPayload(a.data(), a.id);
+      if (!PROVIDER_VISIBLE_STATUSES.includes(ad.status)) return;
+      alertsByHouse[ad.houseId] = alertsByHouse[ad.houseId] || [];
+      alertsByHouse[ad.houseId].push(ad);
+    });
+  } else {
+    const stationIds = await getProviderAssignedStations(safeProviderEmail);
+    if (stationIds && stationIds.length > 0) {
+      const chunkSize = 10;
+      for (let i = 0; i < stationIds.length; i += chunkSize) {
+        const chunk = stationIds.slice(i, i + chunkSize);
+        const snap = await db.collection("houses").where("nearestFireStationId", "in", chunk).get();
+        snap.forEach((d) => houses.push(d.data()));
       }
-    }
-  }
-
-  try {
-    const dispatchedSnap = await db.collection("alerts")
-      .where("dispatchedEmails", "array-contains", safeProviderEmail)
-      .get();
-
-    for (const doc of dispatchedSnap.docs) {
-      const alert = doc.data();
-      if (!PROVIDER_VISIBLE_STATUSES.includes(alert.status)) continue;
-
-      alertsByHouse[alert.houseId] = alertsByHouse[alert.houseId] || [];
-      if (!alertsByHouse[alert.houseId].find((a) => a.alertId === alert.alertId)) {
-        alertsByHouse[alert.houseId].push(alert);
-      }
-
-      if (!houses.find((h) => h.houseId === alert.houseId)) {
-        const houseDoc = await db.collection("houses").doc(alert.houseId).get();
-        if (houseDoc.exists) {
-          houses.push(houseDoc.data());
+      const houseIds = houses.map((h) => h.houseId);
+      if (houseIds.length) {
+        for (let i = 0; i < houseIds.length; i += chunkSize) {
+          const chunk = houseIds.slice(i, i + chunkSize);
+          const alertsSnap = await db.collection("alerts")
+            .where("houseId", "in", chunk)
+            .where("status", "in", PROVIDER_VISIBLE_STATUSES)
+            .get();
+          alertsSnap.forEach((a) => {
+            const ad = a.data();
+            alertsByHouse[ad.houseId] = alertsByHouse[ad.houseId] || [];
+            alertsByHouse[ad.houseId].push(ad);
+          });
         }
       }
     }
-  } catch (err) {
-    console.error("[NEXT_BACKEND] Error fetching dispatched alerts:", err.message);
   }
 
   // Enrich houses with owner contact info once server-side so Provider incident view opens instantly
@@ -728,6 +744,7 @@ export async function createPendingAlert(payload) {
     bbox = null,
     timestamp = null,
     imageId,
+    imageBase64 = null,
     isMockDrill = false,
     verifierBgProb = null,
   } = payload;
@@ -741,29 +758,47 @@ export async function createPendingAlert(payload) {
   if (!houseId) throw new Error("Property (houseId) is required");
 
   let snapshotUrl = null;
-  if (imageId) {
+  if (imageBase64) {
+    try {
+      const destName = imageId || `${cameraId || houseId}_${Date.now()}.jpg`;
+      snapshotUrl = await uploadSnapshotBase64({ base64Image: imageBase64, destinationPath: destName });
+    } catch {
+      snapshotUrl = null;
+    }
+  }
+  if (!snapshotUrl && imageId) {
     if (imageId.startsWith("http") || imageId.startsWith("/")) {
       snapshotUrl = imageId;
     } else {
       const pythonServiceUrl = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
       snapshotUrl = `${pythonServiceUrl}/snapshots/${imageId}`;
     }
-  } else if (isMockDrill) {
+  } else if (!snapshotUrl && isMockDrill) {
     snapshotUrl = "/uploads/snapshots-vnmfX8sBD2usMJAywQsP-1xzVjJQSWKrb08A2PJ4G.jpg";
-  } else {
-    throw new Error("imageId is required");
+  } else if (!snapshotUrl) {
+    throw new Error("imageId or imageBase64 is required");
+  }
+
+  const houseDoc = await db.collection("houses").doc(houseId).get();
+  const houseData = houseDoc.exists ? houseDoc.data() : {};
+  let resolvedOrgId = houseData.orgId || null;
+  if (!resolvedOrgId && houseData.ownerEmail) {
+    const ownerDoc = await db.collection("users").doc(normalizeEmail(houseData.ownerEmail)).get();
+    resolvedOrgId = ownerDoc.exists ? ownerDoc.data()?.orgId || null : null;
   }
 
   const useGeminiCloud = (process.env.ENABLE_GEMINI || "false").toLowerCase() === "true" && !isMockDrill;
   const initialStatus = useGeminiCloud ? "PENDING" : "CONFIRMED_BY_AI";
   const modelLabel = isMockDrill
     ? "Mock Drill Simulation"
-    : "AgniShakti Vision (YOLO26-s 960px + EfficientNetV2-B0)";
+    : "AgniShakti Vision (Local Dual-Stage Cascade)";
 
   const alertRef = db.collection("alerts").doc();
   const nowDate = new Date();
   const alertPayload = {
     alertId: alertRef.id,
+    orgId: resolvedOrgId,
+    ownerEmail: houseData.ownerEmail || null,
     cameraId: cameraId || `drill_${houseId}`,
     houseId,
     status: initialStatus,
@@ -808,7 +843,12 @@ export async function createPendingAlert(payload) {
     });
   }
 
-  return { alertId: alertRef.id, status: initialStatus, isMockDrill: Boolean(isMockDrill) };
+  return {
+    alertId: alertRef.id,
+    status: initialStatus,
+    isMockDrill: Boolean(isMockDrill),
+    detectionImage: snapshotUrl,
+  };
 }
 
 /**
@@ -1047,52 +1087,36 @@ export async function confirmAndSendAlerts(alertId) {
   try {
     const houseDoc = await db.collection("houses").doc(houseId).get();
     const house = houseDoc.data() || {};
-    const ownerEmail = house.ownerEmail;
-    const ownerDoc = ownerEmail ? await db.collection("users").doc(ownerEmail).get() : null;
+    const ownerEmail = house.ownerEmail || alert.ownerEmail;
+    const ownerDoc = ownerEmail ? await db.collection("users").doc(normalizeEmail(ownerEmail)).get() : null;
     const owner = ownerDoc && ownerDoc.exists ? ownerDoc.data() : { email: ownerEmail };
+    const orgId = alert.orgId || house.orgId || owner.orgId || null;
 
-    let station = null;
-    let dispatchMethod = "none";
-
-    try {
-      const { dispatchAlertToNearestResponder } = require("./alertDispatch");
-      const dispatchResult = await dispatchAlertToNearestResponder(
-        alertId,
-        house.coords,
-        { className, detectionImage, aiCheck: aiCheck || geminiCheck, isMockDrill: Boolean(isMockDrill) },
-        db
-      );
-      if (dispatchResult.success) {
-        station = {
-          email: dispatchResult.dispatchedTo.responderEmail,
-          name: dispatchResult.dispatchedTo.responderEmail.split("@")[0],
-          coords: dispatchResult.dispatchedTo.currentLocation,
-        };
-        dispatchMethod = "real_time_active_responder";
-      }
-    } catch {
-      // Fallback handled below
+    // Resolve all responder accounts inside this organization
+    let orgResponders = [];
+    if (orgId) {
+      const respSnap = await db.collection("users")
+        .where("orgId", "==", orgId)
+        .where("role", "==", "provider")
+        .get();
+      orgResponders = respSnap.docs.map((d) => d.data());
     }
 
-    if (!station && house.coords) {
-      station = await findNearestFireStation(house.coords);
-      dispatchMethod = "fallback_nearest_station";
-    }
-
-    const gpsLink = house.coords ? `http://maps.google.com/?q=${house.coords.lat},${house.coords.lng}` : null;
+    const gpsLink = house.coords ? `https://maps.google.com/?q=${house.coords.lat},${house.coords.lng}` : null;
     const attachImage = !(geminiCheck && geminiCheck.sensitive);
     const snapshotUrl = detectionImage;
     const drillTag = isMockDrill ? "[MOCK DRILL] " : "";
     const reasonText = isMockDrill
-      ? "Simulated Mock Drill escalation triggered by property owner."
-      : (aiCheck?.reason || geminiCheck?.reason || "Confirmed by AgniShakti Vision Cascade (YOLO26-s + EfficientNetV2-B0).");
+      ? "Simulated Mock Drill escalation triggered by property user."
+      : (aiCheck?.reason || geminiCheck?.reason || "Confirmed by AgniShakti local fire & smoke verification.");
 
+    // 1. Notify Property User Email
     if (ownerEmail) {
       try {
         await sendAlertEmail({
           toEmail: owner.email || ownerEmail,
           subject: `${drillTag}URGENT: ${(className || "Fire").toUpperCase()} detected at ${house.address || "Property"}`,
-          htmlBody: `<p>Dear ${owner.name || "Owner"},</p><p>${drillTag}Detected <strong>${className}</strong> at ${house.address || "your property"}.</p><p>${reasonText}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Open location in Google Maps</a></p>` : ""}`,
+          htmlBody: `<p>Dear ${owner.name || "User"},</p><p>${drillTag}Detected <strong>${className}</strong> at ${house.address || "your property"}.</p><p>${reasonText}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Open location in Google Maps</a></p>` : ""}`,
           imageUrl: attachImage ? snapshotUrl : null,
         });
       } catch (e) {
@@ -1100,16 +1124,20 @@ export async function confirmAndSendAlerts(alertId) {
       }
     }
 
-    if (station && station.email) {
+    // 2. Notify EVERY Responder in the Organization via Email
+    const dispatchedEmails = [];
+    for (const resp of orgResponders) {
+      if (!resp.email) continue;
+      dispatchedEmails.push(resp.email);
       try {
         await sendAlertEmail({
-          toEmail: station.email,
+          toEmail: resp.email,
           subject: `${drillTag}DISPATCH: ${(className || "Fire").toUpperCase()} at ${house.address || "Property"}`,
-          htmlBody: `<p>${drillTag}Incident at ${house.address || "Property"}</p><p>Owner: ${owner.email || "N/A"}</p><p>${reasonText}</p><p>Dispatch method: ${dispatchMethod}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Navigate</a></p>` : ""}`,
+          htmlBody: `<p>${drillTag}Emergency escalation from <strong>${owner.name || ownerEmail}</strong> (${house.address || "Property"})</p><p>User Phone: ${owner.whatsappNumber || "N/A"}</p><p>${reasonText}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Open in Google Maps</a></p>` : ""}`,
           imageUrl: attachImage ? snapshotUrl : null,
         });
       } catch (e) {
-        console.warn(`[ALERT] Station email error (${alertId}):`, e.message);
+        console.warn(`[ALERT] Responder email error (${resp.email}):`, e.message);
       }
     }
 
@@ -1120,7 +1148,7 @@ export async function confirmAndSendAlerts(alertId) {
         firebaseImageUrl = await uploadSnapshotToFirebaseStorage(imageId, alertId);
       }
     } catch {
-      // Non-fatal fallback to snapshotUrl
+      // Non-fatal fallback
     }
 
     const waMessage = buildAlertMessage({
@@ -1131,28 +1159,40 @@ export async function confirmAndSendAlerts(alertId) {
       isMockDrill: Boolean(isMockDrill),
     });
 
+    // 3. Notify BOTH User AND Organization Responders via WhatsApp
     try {
-      const waRecipients = [];
-      if (owner.whatsappNumber) waRecipients.push(owner.whatsappNumber);
-      if (waRecipients.length === 0) {
-        const envNumbers = (process.env.WHATSAPP_ALERT_NUMBERS || "").split(",").map((n) => n.trim()).filter(Boolean);
-        waRecipients.push(...envNumbers);
+      const waSet = new Set();
+      if (owner.whatsappNumber) waSet.add(owner.whatsappNumber.trim());
+      for (const resp of orgResponders) {
+        const wa = resp.whatsappNumber || resp.phone;
+        if (wa && String(wa).trim()) waSet.add(String(wa).trim());
       }
-      if (waRecipients.length > 0) {
+      if (waSet.size === 0) {
+        (process.env.WHATSAPP_ALERT_NUMBERS || "")
+          .split(",")
+          .map((n) => n.trim())
+          .filter(Boolean)
+          .forEach((n) => waSet.add(n));
+      }
+      if (waSet.size > 0) {
         const { sendWhatsAppAlert } = await import("@/lib/whatsapp");
         await Promise.allSettled(
-          waRecipients.map((to) => sendWhatsAppAlert({ to, message: waMessage, mediaUrl: firebaseImageUrl || undefined }))
+          Array.from(waSet).map((to) =>
+            sendWhatsAppAlert({ to, message: waMessage, mediaUrl: firebaseImageUrl || undefined })
+          )
         );
       }
     } catch {
       // Non-fatal WhatsApp fallback
     }
 
-    const finalStatus = station ? "DISPATCHED" : "NOTIFIED_COOLDOWN";
+    const finalStatus = orgResponders.length > 0 ? "DISPATCHED" : "NOTIFIED_COOLDOWN";
     await alertRef.set({
+      orgId,
       status: finalStatus,
+      dispatchedEmails,
       cooldownExpiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + 10 * 60 * 1000),
-      sentEmails: { ownerSent: true, stationSent: !!(station && station.email) },
+      sentEmails: { ownerSent: Boolean(ownerEmail), stationSent: dispatchedEmails.length > 0 },
       whatsappAlertSent: true,
       firebaseImageUrl: firebaseImageUrl || null,
       whatsappUpdateCount: 0,
@@ -1160,7 +1200,7 @@ export async function confirmAndSendAlerts(alertId) {
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     }, { merge: true });
 
-    return { ok: true, alertId, status: finalStatus };
+    return { ok: true, alertId, status: finalStatus, respondersNotified: dispatchedEmails.length };
   } catch (err) {
     console.error(`[ALERT] Notification pipeline error for ${alertId}:`, err.message);
     await alertRef.set({ status: "CONFIRMED_BY_AI", error: "Notification failed" }, { merge: true });
@@ -1620,13 +1660,13 @@ export async function getAlertsByOwnerEmail(ownerEmail) {
     try {
       const snap = await db.collection("alerts").where("houseId", "in", chunk).get();
       snap.forEach((doc) => {
-        const ad = doc.data();
+        const ad = normalizeAlertPayload(doc.data(), doc.id);
         if (ACTIVE_ALERT_STATUSES.includes(ad.status)) {
-          alerts.push({ id: doc.id, ...ad });
+          alerts.push(ad);
         } else if (recentStatuses.has(ad.status)) {
           const ts = ad.createdAt?.toDate ? ad.createdAt.toDate().getTime() : new Date(ad.createdAt || 0).getTime();
           if (ts >= tenMinutesAgoMs) {
-            alerts.push({ id: doc.id, ...ad });
+            alerts.push(ad);
           }
         }
       });
@@ -1801,206 +1841,410 @@ export async function resetCooldownForUser(ownerEmail) {
 }
 
 /** --------------------------
- * Admin Console & Provisioning
+ * Multi-Tenant Organizations & Admin Provisioning
  * -------------------------- */
 
-export async function listAllAccountsAndStations() {
-  const [usersSnap, stationsSnap, housesSnap, alertsSnap] = await Promise.all([
-    db.collection("users").get(),
-    db.collection("fireStations").get(),
-    db.collection("houses").get(),
-    db.collection("alerts").get(),
+function makeOrgCode(orgName) {
+  const prefix = String(orgName || "ORG")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 5) || "ORG";
+  const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
+  return `${prefix}-${rand}`;
+}
+
+async function ensureAuthCredentials({ email, password, displayName }) {
+  if (!password || password.length < 6) {
+    throw new Error("Password must be at least 6 characters");
+  }
+  const auth = getAdminAuth();
+  if (!auth) throw new Error("Firebase Admin Auth is not configured");
+  const safeEmail = normalizeEmail(email);
+  try {
+    const authUser = await auth.getUserByEmail(safeEmail);
+    await auth.updateUser(authUser.uid, {
+      password,
+      displayName: displayName || authUser.displayName,
+      emailVerified: true,
+    });
+    return authUser;
+  } catch (err) {
+    if (err?.code === "auth/user-not-found") {
+      return auth.createUser({
+        email: safeEmail,
+        password,
+        displayName: displayName || safeEmail.split("@")[0],
+        emailVerified: true,
+      });
+    }
+    throw err;
+  }
+}
+
+export async function createOrganizationAndAdmin({
+  orgName,
+  accessMode = "private",
+  adminName,
+  adminEmail,
+  adminPassword,
+  skipAuthCreate = false,
+}) {
+  if (!orgName || !orgName.trim()) throw new Error("Organization name is required");
+  const safeEmail = normalizeEmail(adminEmail);
+  const existingUser = await db.collection("users").doc(safeEmail).get();
+  if (existingUser.exists) {
+    throw new Error("This email is already registered in an existing organization");
+  }
+
+  if (!skipAuthCreate) {
+    await ensureAuthCredentials({
+      email: safeEmail,
+      password: adminPassword,
+      displayName: adminName || orgName.trim(),
+    });
+  }
+
+  const orgRef = db.collection("organizations").doc();
+  const orgId = orgRef.id;
+  const orgCode = makeOrgCode(orgName);
+  const mode = accessMode === "public" ? "public" : "private";
+
+  await orgRef.set({
+    orgId,
+    name: orgName.trim(),
+    orgCode,
+    accessMode: mode,
+    adminEmail: safeEmail,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  await db.collection("users").doc(safeEmail).set({
+    email: safeEmail,
+    name: (adminName || orgName).trim(),
+    role: "admin",
+    orgId,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  return { success: true, orgId, orgCode, accessMode: mode, adminEmail: safeEmail };
+}
+
+export async function listPublicOrganizations() {
+  const snap = await db.collection("organizations").where("accessMode", "==", "public").get();
+  return snap.docs.map((doc) => {
+    const d = doc.data();
+    return {
+      orgId: d.orgId || doc.id,
+      name: d.name,
+      orgCode: d.orgCode,
+    };
+  });
+}
+
+export async function findOrganizationByIdOrCode(identifier) {
+  const raw = String(identifier || "").trim();
+  if (!raw) return null;
+
+  const byId = await db.collection("organizations").doc(raw).get();
+  if (byId.exists) return byId.data();
+
+  const byCodeSnap = await db
+    .collection("organizations")
+    .where("orgCode", "==", raw.toUpperCase())
+    .limit(1)
+    .get();
+  if (!byCodeSnap.empty) return byCodeSnap.docs[0].data();
+
+  return null;
+}
+
+export async function updateOrganizationSettings(orgId, { name, accessMode }) {
+  if (!orgId) throw new Error("orgId required");
+  const updates = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+  if (name && name.trim()) updates.name = name.trim();
+  if (accessMode === "public" || accessMode === "private") updates.accessMode = accessMode;
+  await db.collection("organizations").doc(orgId).set(updates, { merge: true });
+  return { success: true, ...updates };
+}
+
+export async function joinPublicOrganizationAsUser({
+  orgIdentifier,
+  email,
+  password,
+  name,
+  whatsappNumber = "",
+  address,
+  coords,
+  monitorPassword = null,
+  skipAuthCreate = false,
+}) {
+  const org = await findOrganizationByIdOrCode(orgIdentifier);
+  if (!org) throw new Error("Organization not found");
+  if (org.accessMode !== "public") {
+    throw new Error("This organization is private. Ask your administrator to provision your account.");
+  }
+
+  const safeEmail = normalizeEmail(email);
+  const existingDoc = await db.collection("users").doc(safeEmail).get();
+  if (existingDoc.exists) {
+    throw new Error("An account with this email already exists");
+  }
+
+  if (!skipAuthCreate) {
+    await ensureAuthCredentials({ email: safeEmail, password, displayName: name });
+  }
+
+  await db.collection("users").doc(safeEmail).set({
+    email: safeEmail,
+    name: (name || safeEmail.split("@")[0]).trim(),
+    role: "owner",
+    orgId: org.orgId,
+    whatsappNumber: whatsappNumber.trim(),
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  const propRes = await createHouse({
+    ownerEmail: safeEmail,
+    orgId: org.orgId,
+    address: (address || `${name}'s Property`).trim(),
+    coords: coords || null,
+    monitorPassword,
+  });
+
+  return { success: true, email: safeEmail, orgId: org.orgId, propertyId: propRes.houseId };
+}
+
+export async function listOrgOverviewForAdmin(orgId) {
+  if (!orgId) throw new Error("orgId is required");
+
+  const [orgDoc, usersSnap, housesSnap, camerasSnap, alertsSnap] = await Promise.all([
+    db.collection("organizations").doc(orgId).get(),
+    db.collection("users").where("orgId", "==", orgId).get(),
+    db.collection("houses").where("orgId", "==", orgId).get(),
+    db.collection("cameras").get(),
+    db.collection("alerts").where("orgId", "==", orgId).get(),
   ]);
 
-  const housesByOwner = {};
-  const alertsByStation = {};
-  const houseStationMap = {};
+  const organization = orgDoc.exists ? orgDoc.data() : { orgId, name: "Organization", accessMode: "private" };
+
+  const houseByOwner = {};
+  const houseById = {};
+  const orgHouseIds = new Set();
 
   housesSnap.forEach((doc) => {
     const h = doc.data();
-    const owner = (h.ownerEmail || "").toLowerCase();
-    if (owner) housesByOwner[owner] = (housesByOwner[owner] || 0) + 1;
-    if (h.nearestFireStationId) {
-      houseStationMap[doc.id] = h.nearestFireStationId;
+    houseById[h.houseId] = h;
+    orgHouseIds.add(h.houseId);
+    if (h.ownerEmail) houseByOwner[normalizeEmail(h.ownerEmail)] = h;
+  });
+
+  const camerasCountByHouse = {};
+  camerasSnap.forEach((doc) => {
+    const c = doc.data();
+    if (orgHouseIds.has(c.houseId)) {
+      camerasCountByHouse[c.houseId] = (camerasCountByHouse[c.houseId] || 0) + 1;
     }
   });
 
-  alertsSnap.forEach((doc) => {
-    const a = doc.data();
-    const stId = a.nearestFireStationId || houseStationMap[a.houseId];
-    if (stId) alertsByStation[stId] = (alertsByStation[stId] || 0) + 1;
-  });
-
-  const stationsByEmail = {};
-  const stations = stationsSnap.docs.map((doc) => {
-    const st = { ...doc.data(), stationId: doc.id };
-    const em = (st.email || st.providerEmail || "").toLowerCase();
-    if (em) stationsByEmail[em] = st;
-    return st;
-  });
-
+  const providers = [];
   const owners = [];
-  const admins = [];
-  const providersByEmail = {};
 
   usersSnap.forEach((doc) => {
-    const raw = doc.data();
-    const canonical = normalizeRole(raw.role);
-    const email = (raw.email || doc.id).toLowerCase();
-    const item = {
-      email,
-      name: raw.name || "",
-      role: canonical,
-      whatsappNumber: raw.whatsappNumber || "",
-      propertyCount: housesByOwner[email] || 0,
-      assignedStations: raw.assignedStations || [],
-      createdAt: raw.createdAt?._seconds ? raw.createdAt._seconds * 1000 : null,
-    };
+    const u = doc.data();
+    const role = normalizeRole(u.role);
+    const email = (u.email || doc.id).toLowerCase();
+    const createdAt = u.createdAt?._seconds ? u.createdAt._seconds * 1000 : null;
 
-    if (canonical === "admin") {
-      admins.push(item);
-    } else if (canonical === "provider") {
-      providersByEmail[email] = item;
-    } else {
-      owners.push(item);
-    }
-  });
-
-  const mergedProviders = stations.map((st) => {
-    const em = (st.email || st.providerEmail || "").toLowerCase();
-    const usr = providersByEmail[em] || {};
-    return {
-      stationId: st.stationId,
-      stationName: st.name || "Unnamed Station",
-      address: st.address || "",
-      phone: st.phone || "",
-      email: em,
-      officerName: usr.name || "",
-      coords: st.coords || null,
-      alertCount: alertsByStation[st.stationId] || 0,
-      createdAt: st.createdAt?._seconds ? st.createdAt._seconds * 1000 : usr.createdAt || null,
-    };
-  });
-
-  // Include any provider user without a linked fireStations doc yet
-  Object.values(providersByEmail).forEach((usr) => {
-    if (!stationsByEmail[usr.email]) {
-      mergedProviders.push({
-        stationId: null,
-        stationName: "Unassigned Station Account",
-        address: "",
-        phone: "",
-        email: usr.email,
-        officerName: usr.name,
-        coords: null,
-        alertCount: 0,
-        createdAt: usr.createdAt,
+    if (role === "provider") {
+      providers.push({
+        email,
+        name: u.name || "",
+        unitName: u.unitName || u.name || "Emergency Unit",
+        phone: u.phone || u.whatsappNumber || "",
+        whatsappNumber: u.whatsappNumber || u.phone || "",
+        createdAt,
+      });
+    } else if (role === "owner") {
+      const prop = houseByOwner[email] || null;
+      owners.push({
+        email,
+        name: u.name || "",
+        whatsappNumber: u.whatsappNumber || "",
+        propertyId: prop?.houseId || null,
+        address: prop?.address || "",
+        coords: prop?.coords || null,
+        cameraCount: prop ? camerasCountByHouse[prop.houseId] || 0 : 0,
+        createdAt,
       });
     }
   });
 
+  const alerts = alertsSnap.docs
+    .map((doc) => {
+      const a = doc.data();
+      const prop = houseById[a.houseId] || {};
+      return {
+        alertId: a.alertId || doc.id,
+        houseId: a.houseId,
+        address: prop.address || a.houseId,
+        ownerEmail: a.ownerEmail || prop.ownerEmail || "",
+        cameraId: a.cameraId,
+        className: a.className || "fire",
+        confidence: a.confidence || 0,
+        status: a.responderStatus || a.status,
+        isMockDrill: Boolean(a.isMockDrill),
+        imageUrl: a.detectionImage || null,
+        createdAt: a.createdAt?._seconds ? a.createdAt._seconds * 1000 : a.createdAt ? new Date(a.createdAt).getTime() : 0,
+      };
+    })
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  const activeAlerts = alerts.filter((a) => !["RESOLVED", "FALSE_ALARM", "CANCELLED_BY_USER"].includes(a.status));
+
+  providers.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   owners.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  mergedProviders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  const totalCameras = Object.values(camerasCountByHouse).reduce((acc, n) => acc + n, 0);
 
   return {
+    organization,
+    providers,
     owners,
-    providers: mergedProviders,
-    admins,
+    alerts,
     stats: {
-      totalOwners: owners.length,
-      totalProviders: mergedProviders.length,
-      totalStations: stations.length,
-      totalProperties: housesSnap.size,
-      totalAlerts: alertsSnap.size,
+      totalResponders: providers.length,
+      totalUsers: owners.length,
+      totalCameras,
+      activeAlerts: activeAlerts.length,
     },
   };
 }
 
-export async function createProviderWithCredentials({
+export async function createOrgResponder({
+  orgId,
   email,
   password,
-  officerName,
-  stationName,
-  stationAddress,
-  stationPhone,
-  coords,
+  name,
+  unitName,
+  phone,
+  whatsappNumber,
 }) {
+  if (!orgId) throw new Error("orgId required");
   const safeEmail = normalizeEmail(email);
-  if (!password || password.length < 6) {
-    throw new Error("Initial provider password must be at least 6 characters");
-  }
-
   const existingDoc = await db.collection("users").doc(safeEmail).get();
   if (existingDoc.exists) {
-    const existingRole = normalizeRole(existingDoc.data()?.role);
-    if (existingRole === "admin" || existingRole === "owner") {
-      throw new Error(`Email ${safeEmail} is already registered as ${existingRole}`);
+    const existing = existingDoc.data();
+    if (existing.orgId !== orgId || normalizeRole(existing.role) !== "provider") {
+      throw new Error(`Email ${safeEmail} already belongs to another account`);
     }
   }
 
-  let authUser = null;
-  try {
-    authUser = await admin.auth().getUserByEmail(safeEmail);
-    await admin.auth().updateUser(authUser.uid, {
-      password,
-      displayName: officerName || stationName,
-      emailVerified: true,
-    });
-  } catch (err) {
-    if (err?.code === "auth/user-not-found") {
-      authUser = await admin.auth().createUser({
-        email: safeEmail,
-        password,
-        displayName: officerName || stationName,
-        emailVerified: true,
-      });
-    } else {
-      throw err;
-    }
-  }
+  await ensureAuthCredentials({ email: safeEmail, password, displayName: name || unitName });
 
-  const result = await registerFireStation({
-    email: safeEmail,
-    name: officerName || stationName,
-    stationName,
-    stationAddress,
-    stationPhone,
-    coords,
-  });
+  await db.collection("users").doc(safeEmail).set(
+    {
+      email: safeEmail,
+      name: (name || unitName || "Responder").trim(),
+      unitName: (unitName || name || "Emergency Response").trim(),
+      phone: (phone || whatsappNumber || "").trim(),
+      whatsappNumber: (whatsappNumber || phone || "").trim(),
+      role: "provider",
+      orgId,
+      createdAt: existingDoc.exists ? existingDoc.data().createdAt : admin.firestore.FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
 
-  return {
-    success: true,
-    uid: authUser?.uid || null,
-    email: safeEmail,
-    stationId: result.stationId,
-  };
+  return { success: true, email: safeEmail, orgId };
 }
 
-export async function updateProviderPassword(email, newPassword) {
+export async function createOrgPropertyUser({
+  orgId,
+  email,
+  password,
+  name,
+  whatsappNumber = "",
+  address,
+  coords,
+  monitorPassword = null,
+}) {
+  if (!orgId) throw new Error("orgId required");
+  const safeEmail = normalizeEmail(email);
+  const existingDoc = await db.collection("users").doc(safeEmail).get();
+  if (existingDoc.exists) {
+    const existing = existingDoc.data();
+    if (existing.orgId !== orgId || normalizeRole(existing.role) !== "owner") {
+      throw new Error(`Email ${safeEmail} already belongs to another account`);
+    }
+  }
+
+  await ensureAuthCredentials({ email: safeEmail, password, displayName: name });
+
+  await db.collection("users").doc(safeEmail).set(
+    {
+      email: safeEmail,
+      name: (name || safeEmail.split("@")[0]).trim(),
+      whatsappNumber: (whatsappNumber || "").trim(),
+      role: "owner",
+      orgId,
+      createdAt: existingDoc.exists ? existingDoc.data().createdAt : admin.firestore.FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  const propRes = await createHouse({
+    ownerEmail: safeEmail,
+    orgId,
+    address: (address || `${name}'s Property`).trim(),
+    coords: coords || null,
+    monitorPassword,
+  });
+
+  return { success: true, email: safeEmail, orgId, propertyId: propRes.houseId };
+}
+
+export async function updateOrgMemberPassword({ orgId, email, newPassword }) {
   const safeEmail = normalizeEmail(email);
   if (!newPassword || newPassword.length < 6) {
     throw new Error("Password must be at least 6 characters");
   }
   const userDoc = await db.collection("users").doc(safeEmail).get();
-  if (!userDoc.exists || normalizeRole(userDoc.data()?.role) !== "provider") {
-    throw new Error("Target account is not a fire station provider");
+  if (!userDoc.exists || userDoc.data()?.orgId !== orgId) {
+    throw new Error("Member does not belong to your organization");
   }
-  const authUser = await admin.auth().getUserByEmail(safeEmail);
-  await admin.auth().updateUser(authUser.uid, { password: newPassword });
+  const auth = getAdminAuth();
+  if (auth) {
+    const authUser = await auth.getUserByEmail(safeEmail);
+    await auth.updateUser(authUser.uid, { password: newPassword });
+  }
   return { success: true, email: safeEmail };
 }
 
-export async function deleteProviderStation({ email, stationId }) {
+export async function deleteOrgMember({ orgId, email }) {
   const safeEmail = normalizeEmail(email);
-  if (stationId) {
-    await db.collection("fireStations").doc(stationId).delete();
+  const userDoc = await db.collection("users").doc(safeEmail).get();
+  if (!userDoc.exists || userDoc.data()?.orgId !== orgId) {
+    throw new Error("Member does not belong to your organization");
   }
+  if (normalizeRole(userDoc.data()?.role) === "admin") {
+    throw new Error("Cannot delete the primary organization administrator");
+  }
+
+  const housesSnap = await db.collection("houses").where("ownerEmail", "==", safeEmail).get();
+  for (const h of housesSnap.docs) {
+    await deleteHouse(h.id);
+  }
+
   await db.collection("users").doc(safeEmail).delete();
   try {
-    const authUser = await admin.auth().getUserByEmail(safeEmail);
-    await admin.auth().deleteUser(authUser.uid);
+    const auth = getAdminAuth();
+    if (auth) {
+      const authUser = await auth.getUserByEmail(safeEmail);
+      await auth.deleteUser(authUser.uid);
+    }
   } catch {
-    // Ignore if already absent in Firebase Auth
+    // Ignore if absent in Auth
   }
   return { success: true };
 }

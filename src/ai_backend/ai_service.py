@@ -20,13 +20,14 @@ from pydantic import BaseModel
 # Load environment variables from .env file
 load_dotenv()
 
-# Make fire-smoke runtime package importable regardless of cwd
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# Use self-contained runtime package inside src/ai_backend/runtime
+AI_BACKEND_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = AI_BACKEND_ROOT.parents[1]
 FIRE_SMOKE_ROOT = REPO_ROOT / "fire-smoke_Training"
-if str(FIRE_SMOKE_ROOT) not in sys.path:
-    sys.path.insert(0, str(FIRE_SMOKE_ROOT))
+if str(AI_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(AI_BACKEND_ROOT))
 
-from src.runtime.service_adapter import AgniShaktiDetectorService  # noqa: E402
+from runtime.service_adapter import AgniShaktiDetectorService  # noqa: E402
 
 # ------------------------------
 # Setup
@@ -40,7 +41,10 @@ os.makedirs(SNAPSHOT_DIR, exist_ok=True)
 ALERT_THROTTLE_SECONDS = 5
 _last_alert_time = {}
 
-DELIVERABLES_DIR = Path(os.getenv("AGNI_DELIVERABLES_DIR", str(FIRE_SMOKE_ROOT / "deliverables" / "active")))
+_DEFAULT_LOCAL_MODELS = AI_BACKEND_ROOT / "models" / "active"
+_FALLBACK_TRAINED_MODELS = FIRE_SMOKE_ROOT / "deliverables" / "active"
+_RESOLVED_MODEL_DIR = _DEFAULT_LOCAL_MODELS if (_DEFAULT_LOCAL_MODELS / "detector_fp32.pt").exists() else _FALLBACK_TRAINED_MODELS
+DELIVERABLES_DIR = Path(os.getenv("AGNI_DELIVERABLES_DIR", str(_RESOLVED_MODEL_DIR)))
 TEMPORAL_N = int(os.getenv("AGNI_TEMPORAL_N", "6"))
 
 try:

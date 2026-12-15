@@ -22,7 +22,9 @@ import {
 import BrandMark from '@/components/BrandMark';
 import AmbientHeroWhispers from '@/components/AmbientHeroWhispers';
 import { useAuth } from '@/context/AuthContext';
+import { apiFetch } from '@/lib/apiFetch';
 import { getDashboardPathForRole } from '@/lib/roles';
+import { getGithubRepoUrl, isMarketingOnlyMode } from '@/lib/deploymentMode';
 
 const HERO_PILLARS = [
   {
@@ -139,14 +141,16 @@ export default function LandingPage() {
   const router = useRouter();
   const [dashboardHref, setDashboardHref] = useState(null);
   const [openFaq, setOpenFaq] = useState(0);
+  const isMarketing = isMarketingOnlyMode();
+  const githubUrl = getGithubRepoUrl();
 
   useEffect(() => {
     let active = true;
-    if (!currentUser?.email) {
+    if (isMarketing || !currentUser?.email) {
       setDashboardHref(null);
       return;
     }
-    fetch('/api/auth/login', {
+    apiFetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: currentUser.email }),
@@ -173,7 +177,17 @@ export default function LandingPage() {
           <BrandMark href="/" subtitle="Visual Fire Protection" />
 
           <div className="flex items-center gap-3">
-            {dashboardHref ? (
+            {isMarketing ? (
+              <a
+                href={githubUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-2 bg-[#DC2626] hover:bg-[#B91C1C] px-4 py-2 text-xs font-semibold tracking-wide text-white rounded-[2px] transition-colors"
+              >
+                Get AgniShakti
+                <ArrowRight className="h-3.5 w-3.5" />
+              </a>
+            ) : dashboardHref ? (
               <button
                 type="button"
                 onClick={() => router.push(dashboardHref)}
@@ -183,13 +197,21 @@ export default function LandingPage() {
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             ) : (
-              <Link
-                href="/login"
-                className="inline-flex items-center gap-2 border border-zinc-700 hover:border-white bg-[#111114] px-4 py-2 text-xs font-semibold tracking-wide text-white rounded-[2px] transition-colors"
-              >
-                Sign In
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Link>
+              <>
+                <Link
+                  href="/setup"
+                  className="hidden sm:inline-flex items-center text-xs font-medium text-zinc-300 hover:text-white transition-colors px-2 py-2"
+                >
+                  Set Up Org
+                </Link>
+                <Link
+                  href="/login"
+                  className="inline-flex items-center gap-2 border border-zinc-700 hover:border-white bg-[#111114] px-4 py-2 text-xs font-semibold tracking-wide text-white rounded-[2px] transition-colors"
+                >
+                  Sign In
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </>
             )}
           </div>
         </div>
@@ -225,15 +247,29 @@ export default function LandingPage() {
 
             {/* Horizontal Split Row: Crisp White Pill CTA + Vertical Hairline + Concise Human Value */}
             <div className="mt-10 flex flex-col sm:flex-row sm:items-center gap-6 sm:gap-8">
-              <Link
-                href={dashboardHref || '/login'}
-                className="inline-flex items-center justify-between gap-4 rounded-full bg-white hover:bg-zinc-200 pl-6 pr-2.5 py-2.5 text-sm font-semibold text-[#09090B] transition-colors shrink-0 w-fit"
-              >
-                <span>{dashboardHref ? 'Open Your Console' : 'Protect Your Space'}</span>
-                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#09090B] text-white">
-                  <ArrowRight className="h-4 w-4" />
-                </span>
-              </Link>
+              {isMarketing ? (
+                <a
+                  href={githubUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-between gap-4 rounded-full bg-white hover:bg-zinc-200 pl-6 pr-2.5 py-2.5 text-sm font-semibold text-[#09090B] transition-colors shrink-0 w-fit"
+                >
+                  <span>Get AgniShakti</span>
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#09090B] text-white">
+                    <ArrowRight className="h-4 w-4" />
+                  </span>
+                </a>
+              ) : (
+                <Link
+                  href={dashboardHref || '/login'}
+                  className="inline-flex items-center justify-between gap-4 rounded-full bg-white hover:bg-zinc-200 pl-6 pr-2.5 py-2.5 text-sm font-semibold text-[#09090B] transition-colors shrink-0 w-fit"
+                >
+                  <span>{dashboardHref ? 'Open Your Console' : 'Protect Your Space'}</span>
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#09090B] text-white">
+                    <ArrowRight className="h-4 w-4" />
+                  </span>
+                </Link>
+              )}
 
               <div className="hidden sm:block h-12 w-px bg-zinc-700 shrink-0" />
 
@@ -424,10 +460,16 @@ export default function LandingPage() {
               </div>
 
               <div className="mt-8 pt-6 border-t border-zinc-800 flex items-center justify-between text-xs text-zinc-400">
-                <span>Provisioned station credentials sign in via the same unified portal.</span>
-                <Link href="/login" className="text-white hover:text-[#DC2626] font-semibold inline-flex items-center gap-1 shrink-0 ml-4">
-                  Sign In <ArrowRight className="w-3.5 h-3.5" />
-                </Link>
+                <span>Provisioned responder credentials sign in via the local portal.</span>
+                {isMarketing ? (
+                  <a href={githubUrl} target="_blank" rel="noreferrer" className="text-white hover:text-[#DC2626] font-semibold inline-flex items-center gap-1 shrink-0 ml-4">
+                    Get AgniShakti <ArrowRight className="w-3.5 h-3.5" />
+                  </a>
+                ) : (
+                  <Link href="/login" className="text-white hover:text-[#DC2626] font-semibold inline-flex items-center gap-1 shrink-0 ml-4">
+                    Sign In <ArrowRight className="w-3.5 h-3.5" />
+                  </Link>
+                )}
               </div>
             </div>
           </div>
@@ -528,17 +570,31 @@ export default function LandingPage() {
               Put your cameras on watch today.
             </h2>
             <p className="mt-2 text-sm text-zinc-400">
-              Sign in to enroll your properties, test footage privately, or access your assigned fire station command view.
+              {isMarketing
+                ? 'Clone the open-source repository, run the setup script to download dependencies and detection weights, and launch AgniShakti locally in Chrome.'
+                : 'Sign in to connect cameras at your property, test footage privately, or access your organization responder console.'}
             </p>
           </div>
 
-          <Link
-            href={dashboardHref || '/login'}
-            className="inline-flex items-center gap-3 bg-[#DC2626] hover:bg-[#B91C1C] px-7 py-3.5 text-sm font-semibold text-white rounded-[2px] transition-colors shrink-0"
-          >
-            <span>{dashboardHref ? 'Go to Dashboard' : 'Sign In / Create Account'}</span>
-            <ArrowRight className="h-4 w-4" />
-          </Link>
+          {isMarketing ? (
+            <a
+              href={githubUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-3 bg-[#DC2626] hover:bg-[#B91C1C] px-7 py-3.5 text-sm font-semibold text-white rounded-[2px] transition-colors shrink-0"
+            >
+              <span>Get AgniShakti on GitHub</span>
+              <ArrowRight className="h-4 w-4" />
+            </a>
+          ) : (
+            <Link
+              href={dashboardHref || '/login'}
+              className="inline-flex items-center gap-3 bg-[#DC2626] hover:bg-[#B91C1C] px-7 py-3.5 text-sm font-semibold text-white rounded-[2px] transition-colors shrink-0"
+            >
+              <span>{dashboardHref ? 'Go to Dashboard' : 'Sign In / Set Up Org'}</span>
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          )}
         </div>
       </section>
 
@@ -547,9 +603,20 @@ export default function LandingPage() {
         <div className="mx-auto flex max-w-7xl flex-col sm:flex-row items-start sm:items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
           <BrandMark href="/" subtitle="Visual Fire Protection" />
           <div className="flex items-center gap-6 text-xs text-zinc-500">
-            <Link href="/login" className="hover:text-white transition-colors">
-              Sign In
-            </Link>
+            {isMarketing ? (
+              <a href={githubUrl} target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
+                GitHub
+              </a>
+            ) : (
+              <>
+                <Link href="/setup" className="hover:text-white transition-colors">
+                  Set Up Org
+                </Link>
+                <Link href="/login" className="hover:text-white transition-colors">
+                  Sign In
+                </Link>
+              </>
+            )}
             <span>&copy; {new Date().getFullYear()} AgniShakti</span>
           </div>
         </div>

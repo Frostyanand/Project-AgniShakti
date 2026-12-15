@@ -1,42 +1,29 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/adminAuth";
-import { createProviderWithCredentials } from "@/app/backend";
+import { createOrgResponder } from "@/app/backend";
 
 export async function POST(request) {
+  const auth = await verifyAdminRequest(request);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
-    const auth = await verifyAdminRequest(request);
-    if (!auth.ok) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    const { email, password, name, unitName, stationName, stationPhone } = await request.json();
+    if (!email || !password || (!name && !unitName && !stationName)) {
+      return NextResponse.json({ error: "Missing required responder fields" }, { status: 400 });
     }
-
-    const body = await request.json();
-    const { email, password, officerName, name, stationName, stationAddress, stationPhone, coords } = body;
-    if (!email || !password || !stationName || !stationAddress || !stationPhone || coords?.lat == null || coords?.lng == null) {
-      return NextResponse.json(
-        { error: "Missing required fields for station provisioning" },
-        { status: 400 }
-      );
-    }
-
-    const result = await createProviderWithCredentials({
+    const result = await createOrgResponder({
+      orgId: auth.orgId,
       email,
       password,
-      officerName: officerName || name || stationName,
-      stationName,
-      stationAddress,
-      stationPhone,
-      coords,
+      name: name || stationName,
+      unitName: unitName || stationName || name,
+      phone: stationPhone || "",
+      whatsappNumber: stationPhone || "",
     });
-    return NextResponse.json({
-      success: true,
-      ...result,
-      message: "Fire station and login credentials provisioned",
-    });
+    return NextResponse.json({ success: true, ...result });
   } catch (error) {
-    console.error("[API] /api/stations/register error:", error.message);
-    return NextResponse.json(
-      { error: error.message || "Failed to provision station" },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: error.message || "Provisioning failed" }, { status: 400 });
   }
 }

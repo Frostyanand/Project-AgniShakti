@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Navigation, Wifi, WifiOff, AlertCircle, CheckCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { apiFetch } from '@/lib/apiFetch';
 
 /**
  * ResponderLocationTracker — Real-time GPS telemetry bar for fire station units
@@ -79,7 +80,7 @@ const ResponderLocationTracker = ({ responderId, responderEmail, onStatusChange 
 
   const updateLocationInFirestore = async (location) => {
     try {
-      await fetch('/api/responder/heartbeat', {
+      await apiFetch('/api/responder/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -100,7 +101,7 @@ const ResponderLocationTracker = ({ responderId, responderEmail, onStatusChange 
 
   const updateResponderStatus = async (status) => {
     try {
-      await fetch('/api/responder/heartbeat', {
+      await apiFetch('/api/responder/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ responderId, responderEmail, status }),

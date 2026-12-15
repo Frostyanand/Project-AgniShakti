@@ -3,73 +3,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Pause, Play, Shield, Trash2, Video } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { apiFetch } from '@/lib/apiFetch';
+import { drawDetectionBoxes } from '@/lib/drawDetections';
 
 const PYTHON_API_URL = process.env.NEXT_PUBLIC_PYTHON_API_URL || 'http://127.0.0.1:8000';
-
-/**
- * Computes object-contain letterbox offset so overlay bounding boxes align pixel-for-pixel
- * with the underlying video frame dimensions regardless of viewport aspect ratio.
- */
-function drawDetectionBoxes(canvas, frameW, frameH, detections) {
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
-
-  if (canvas.width !== Math.round(rect.width) || canvas.height !== Math.round(rect.height)) {
-    canvas.width = Math.round(rect.width);
-    canvas.height = Math.round(rect.height);
-  }
-
-  const ctx = canvas.getContext('2d');
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  if (!detections || detections.length === 0 || !frameW || !frameH) return;
-
-  const scale = Math.min(canvas.width / frameW, canvas.height / frameH);
-  const drawW = frameW * scale;
-  const drawH = frameH * scale;
-  const offsetX = (canvas.width - drawW) / 2;
-  const offsetY = (canvas.height - drawH) / 2;
-
-  detections.forEach((det) => {
-    const [x1, y1, x2, y2] = det.bbox || [0, 0, 0, 0];
-    const rx = offsetX + x1 * scale;
-    const ry = offsetY + y1 * scale;
-    const rw = (x2 - x1) * scale;
-    const rh = (y2 - y1) * scale;
-
-    const isFire = String(det.class || '').toLowerCase() === 'fire';
-    const stroke = isFire ? '#DC2626' : '#D97706';
-
-    // Box perimeter + subtle interior fill
-    ctx.fillStyle = isFire ? 'rgba(220, 38, 38, 0.08)' : 'rgba(217, 119, 6, 0.08)';
-    ctx.fillRect(rx, ry, rw, rh);
-
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = stroke;
-    ctx.strokeRect(rx, ry, rw, rh);
-
-    // Corner bracket accents for crisp HUD readability
-    const corner = Math.min(14, Math.max(6, Math.min(rw, rh) * 0.2));
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(rx, ry + corner); ctx.lineTo(rx, ry); ctx.lineTo(rx + corner, ry);
-    ctx.moveTo(rx + rw - corner, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + corner);
-    ctx.moveTo(rx, ry + rh - corner); ctx.lineTo(rx, ry + rh); ctx.lineTo(rx + corner, ry + rh);
-    ctx.moveTo(rx + rw - corner, ry + rh); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx + rw, ry + rh - corner);
-    ctx.stroke();
-
-    // Label strip
-    const label = `${String(det.class || 'DET').toUpperCase()} ${(Number(det.confidence || 0) * 100).toFixed(0)}%`;
-    ctx.font = '600 11px monospace';
-    const textW = ctx.measureText(label).width;
-    const labelY = ry > 22 ? ry - 20 : ry + 2;
-    ctx.fillStyle = stroke;
-    ctx.fillRect(rx, labelY, textW + 10, 18);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillText(label, rx + 5, labelY + 13);
-  });
-}
 
 export default function CameraFeedTile({
   camera,
@@ -213,12 +150,13 @@ export default function CameraFeedTile({
               const isBlocked = activeAlert && blockingStatuses.includes(activeAlert.status);
 
               if (!isBlocked) {
-                const triggerRes = await fetch('/api/alerts/client-trigger', {
+                const triggerRes = await apiFetch('/api/alerts/client-trigger', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     cameraId: camera.cameraId,
                     imageId: result.imageId,
+                    imageBase64: result.imageBase64 || null,
                     className: result.detection.class,
                     confidence: result.detection.confidence,
                     bbox: result.detection.bbox,
@@ -229,13 +167,18 @@ export default function CameraFeedTile({
                 if (triggerRes.ok) {
                   const triggerJson = await triggerRes.json();
                   if (triggerJson.alertId) {
+                    const previewUrl = result.imageBase64
+                      ? result.imageBase64.startsWith('data:')
+                        ? result.imageBase64
+                        : `data:image/jpeg;base64,${result.imageBase64}`
+                      : `/api/snapshots/${result.imageId}`;
                     onAlertTriggered?.({
                       alertId: triggerJson.alertId,
                       cameraId: camera.cameraId,
                       houseId: camera.houseId,
                       status: triggerJson.status || 'CONFIRMED_BY_AI',
                       isMockDrill: false,
-                      imageUrl: `/api/snapshots/${result.imageId}`,
+                      imageUrl: previewUrl,
                       detectionData: {
                         className: result.detection.class,
                         confidence: result.detection.confidence,
@@ -266,7 +209,7 @@ export default function CameraFeedTile({
     const nextState = !isMonitoring;
     const endpoint = nextState ? '/api/monitoring/start' : '/api/monitoring/stop';
     try {
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cameraId: camera.cameraId }),
@@ -285,7 +228,7 @@ export default function CameraFeedTile({
   const handleDelete = async () => {
     if (!window.confirm(`Remove camera "${camera.label}"?`)) return;
     try {
-      const res = await fetch('/api/cameras', {
+      const res = await apiFetch('/api/cameras', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cameraId: camera.cameraId }),

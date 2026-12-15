@@ -1,21 +1,26 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
 import {
+  AlertTriangle,
   Building2,
+  Check,
   CheckCircle2,
   Copy,
+  Download,
+  Globe,
   KeyRound,
+  Link2,
   Loader2,
+  Lock,
   LogOut,
   MapPin,
-  Phone,
   Plus,
   RefreshCw,
   Search,
+  Settings,
   Shield,
   Trash2,
   Users,
@@ -35,42 +40,66 @@ function generateTempPassword() {
   return out;
 }
 
-export default function AdminConsolePage() {
+function formatTime(ms) {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+export default function OrganizationAdminPage() {
   const { currentUser, loading: authLoading, signOutUser } = useAuth();
   const router = useRouter();
 
   const [authorized, setAuthorized] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [activeTab, setActiveTab] = useState('providers'); // 'providers' | 'owners'
+  const [activeNav, setActiveNav] = useState('responders'); // 'responders' | 'users' | 'alerts' | 'settings'
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [data, setData] = useState({
-    owners: [],
+  const [orgData, setOrgData] = useState({
+    organization: { name: '', orgCode: '', accessMode: 'private' },
     providers: [],
-    admins: [],
-    stats: { totalOwners: 0, totalProviders: 0, totalStations: 0, totalProperties: 0, totalAlerts: 0 },
+    owners: [],
+    alerts: [],
+    stats: { totalResponders: 0, totalUsers: 0, totalCameras: 0, activeAlerts: 0 },
   });
 
-  // Provision Station Modal
-  const [showProvisionModal, setShowProvisionModal] = useState(false);
+  // Modals & Credentials feedback
+  const [showResponderModal, setShowResponderModal] = useState(false);
+  const [showUserModal, setShowUserModal] = useState(false);
   const [showLocationPicker, setShowLocationPicker] = useState(false);
+  const [issuedAccount, setIssuedAccount] = useState(null);
   const [submitting, setSubmitting] = useState(false);
-  const [provisionedCreds, setProvisionedCreds] = useState(null);
-  const [stationForm, setStationForm] = useState({
-    stationName: '',
-    officerName: '',
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const [responderForm, setResponderForm] = useState({
+    name: '',
+    unitName: '',
     email: '',
     password: '',
-    stationPhone: '',
-    stationAddress: '',
-    coords: null,
+    phone: '',
+    whatsappNumber: '',
   });
 
-  // Reset Password Modal
+  const [userForm, setUserForm] = useState({
+    name: '',
+    email: '',
+    password: '',
+    whatsappNumber: '',
+    address: '',
+    coords: null,
+    monitorPassword: '',
+  });
+
   const [resetTarget, setResetTarget] = useState(null);
   const [newPassword, setNewPassword] = useState('');
-  const [resetting, setResetting] = useState(false);
+
+  const [hubUrlExport, setHubUrlExport] = useState('');
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && !hubUrlExport) {
+      setHubUrlExport(window.location.origin);
+    }
+  }, [hubUrlExport]);
 
   const loadOverview = useCallback(async (userObj, showSpin = false) => {
     if (!userObj) return;
@@ -82,17 +111,18 @@ export default function AdminConsolePage() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to load system directory');
+        throw new Error(err.error || 'Failed to load organization overview');
       }
       const json = await res.json();
-      setData({
-        owners: json.owners || [],
+      setOrgData({
+        organization: json.organization || {},
         providers: json.providers || [],
-        admins: json.admins || [],
+        owners: json.owners || [],
+        alerts: json.alerts || [],
         stats: json.stats || {},
       });
     } catch (err) {
-      toast.error(err?.message || 'Unable to load accounts');
+      toast.error(err?.message || 'Unable to load workspace');
     } finally {
       if (showSpin) setRefreshing(false);
     }
@@ -108,29 +138,25 @@ export default function AdminConsolePage() {
     let mounted = true;
     const verifyAndLoad = async () => {
       try {
-        const loginRes = await fetch('/api/auth/login', {
+        const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: currentUser.email }),
         });
-
-        if (!loginRes.ok) {
+        if (!res.ok) {
           router.replace('/login');
           return;
         }
-        const loginData = await loginRes.json();
-        const role = normalizeRole(loginData.user?.role);
-
+        const json = await res.json();
+        const role = normalizeRole(json.user?.role);
         if (role !== 'admin') {
-          toast.error('Administrator access only.');
           router.replace(getDashboardPathForRole(role));
           return;
         }
-
         if (mounted) setAuthorized(true);
         await loadOverview(currentUser);
       } catch {
-        if (mounted) toast.error('Authorization check failed.');
+        if (mounted) toast.error('Failed to verify session');
       } finally {
         if (mounted) setLoading(false);
       }
@@ -142,39 +168,35 @@ export default function AdminConsolePage() {
     };
   }, [authLoading, currentUser, router, loadOverview]);
 
-  const filteredProviders = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return data.providers;
-    return data.providers.filter(
-      (p) =>
-        p.stationName?.toLowerCase().includes(q) ||
-        p.email?.toLowerCase().includes(q) ||
-        p.address?.toLowerCase().includes(q)
-    );
-  }, [data.providers, searchQuery]);
+  const setAccessMode = async (nextMode) => {
+    if (orgData.organization?.accessMode === nextMode) return;
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch('/api/admin/overview', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ accessMode: nextMode }),
+      });
+      if (!res.ok) throw new Error('Failed to update enrollment policy');
+      setOrgData((prev) => ({
+        ...prev,
+        organization: { ...prev.organization, accessMode: nextMode },
+      }));
+      toast.success(
+        nextMode === 'public'
+          ? 'Enrollment policy updated to Public.'
+          : 'Enrollment policy updated to Private.'
+      );
+    } catch (err) {
+      toast.error(err?.message || 'Update failed');
+    }
+  };
 
-  const filteredOwners = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return data.owners;
-    return data.owners.filter(
-      (o) =>
-        o.name?.toLowerCase().includes(q) ||
-        o.email?.toLowerCase().includes(q) ||
-        o.whatsappNumber?.toLowerCase().includes(q)
-    );
-  }, [data.owners, searchQuery]);
-
-  const handleProvisionStation = async (e) => {
+  const handleProvisionResponder = async (e) => {
     e.preventDefault();
-    if (!stationForm.coords) {
-      toast.error('Select station GPS coordinates first.');
-      return;
-    }
-    if (!stationForm.password || stationForm.password.length < 6) {
-      toast.error('Initial login password must be at least 6 characters.');
-      return;
-    }
-
     setSubmitting(true);
     try {
       const token = await currentUser.getIdToken();
@@ -184,30 +206,64 @@ export default function AdminConsolePage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(stationForm),
+        body: JSON.stringify(responderForm),
       });
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || 'Station provisioning failed');
+      if (!res.ok) throw new Error(json.error || 'Could not create responder');
 
-      toast.success(`Provisioned ${stationForm.stationName}`);
-      setProvisionedCreds({
-        stationName: stationForm.stationName,
-        email: json.email || stationForm.email,
-        password: stationForm.password,
+      toast.success(`Added ${responderForm.unitName || responderForm.name}`);
+      setIssuedAccount({
+        label: responderForm.unitName || responderForm.name,
+        role: 'Responder',
+        email: json.email || responderForm.email,
+        password: responderForm.password,
       });
-      setStationForm({
-        stationName: '',
-        officerName: '',
-        email: '',
-        password: '',
-        stationPhone: '',
-        stationAddress: '',
-        coords: null,
-      });
-      setShowProvisionModal(false);
+      setResponderForm({ name: '', unitName: '', email: '', password: '', phone: '', whatsappNumber: '' });
+      setShowResponderModal(false);
       await loadOverview(currentUser);
     } catch (err) {
-      toast.error(err?.message || 'Unable to provision fire station');
+      toast.error(err?.message || 'Failed to add responder');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleProvisionUser = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(userForm),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || 'Could not create user account');
+
+      toast.success(`Added ${userForm.name}`);
+      setIssuedAccount({
+        label: userForm.name,
+        role: 'User',
+        email: json.email || userForm.email,
+        password: userForm.password,
+      });
+      setUserForm({
+        name: '',
+        email: '',
+        password: '',
+        whatsappNumber: '',
+        address: '',
+        coords: null,
+        monitorPassword: '',
+      });
+      setShowUserModal(false);
+      await loadOverview(currentUser);
+    } catch (err) {
+      toast.error(err?.message || 'Failed to add user');
     } finally {
       setSubmitting(false);
     }
@@ -219,11 +275,11 @@ export default function AdminConsolePage() {
       toast.error('Password must be at least 6 characters.');
       return;
     }
-
-    setResetting(true);
+    setSubmitting(true);
     try {
       const token = await currentUser.getIdToken();
-      const res = await fetch('/api/admin/providers', {
+      const endpoint = resetTarget.role === 'provider' ? '/api/admin/providers' : '/api/admin/users';
+      const res = await fetch(endpoint, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -234,509 +290,744 @@ export default function AdminConsolePage() {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error || 'Password update failed');
 
-      toast.success(`Updated login password for ${resetTarget.email}`);
-      setProvisionedCreds({
-        stationName: resetTarget.stationName,
+      setIssuedAccount({
+        label: resetTarget.name,
+        role: resetTarget.role === 'provider' ? 'Responder' : 'User',
         email: resetTarget.email,
         password: newPassword,
       });
       setResetTarget(null);
       setNewPassword('');
+      toast.success('Password updated.');
     } catch (err) {
-      toast.error(err?.message || 'Unable to update password');
+      toast.error(err?.message || 'Password update failed');
     } finally {
-      setResetting(false);
+      setSubmitting(false);
     }
   };
 
-  const handleDeleteProvider = async (provider) => {
-    if (
-      !window.confirm(
-        `Revoke credentials and remove fire station "${provider.stationName}" (${provider.email})?`
-      )
-    ) {
-      return;
-    }
-
+  const handleRemoveMember = async (email, role) => {
+    if (!window.confirm(`Remove ${email} from this organization?`)) return;
     try {
       const token = await currentUser.getIdToken();
-      const res = await fetch('/api/admin/providers', {
+      const endpoint = role === 'provider' ? '/api/admin/providers' : '/api/admin/users';
+      const res = await fetch(endpoint, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ email: provider.email, stationId: provider.stationId }),
+        body: JSON.stringify({ email }),
       });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || 'Delete failed');
-      toast.success('Fire station access revoked.');
+      if (!res.ok) throw new Error('Removal failed');
+      toast.success(`Removed ${email}`);
       await loadOverview(currentUser);
     } catch (err) {
-      toast.error(err?.message || 'Failed to remove station');
+      toast.error(err?.message || 'Failed to remove account');
     }
   };
 
-  const copyCredentials = () => {
-    if (!provisionedCreds) return;
-    const text = `AgniShakti Responder Login\nStation: ${provisionedCreds.stationName}\nEmail: ${provisionedCreds.email}\nPassword: ${provisionedCreds.password}\nLogin URL: ${window.location.origin}/login`;
-    navigator.clipboard?.writeText(text);
-    toast.success('Credentials copied to clipboard.');
+  const handleDownloadConnectFile = async () => {
+    try {
+      const res = await fetch(
+        `/api/organizations/connect-info?orgId=${encodeURIComponent(orgData.organization?.orgId || '')}`
+      );
+      if (!res.ok) throw new Error('Could not export connection file');
+      const info = await res.json();
+      const bundle = {
+        hubUrl: hubUrlExport.trim().replace(/\/+$/, ''),
+        orgId: info.orgId || orgData.organization?.orgId,
+        orgName: info.orgName || orgData.organization?.name,
+        orgCode: info.orgCode || orgData.organization?.orgCode,
+        accessMode: orgData.organization?.accessMode,
+        firebaseConfig: info.firebaseConfig,
+      };
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `agnishakti-connect-${(orgData.organization?.orgCode || 'org').toLowerCase()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success('Connection file downloaded.');
+    } catch (err) {
+      toast.error(err?.message || 'Export failed');
+    }
   };
 
-  const handleSignOut = async () => {
-    await signOutUser();
-    router.replace('/login');
-  };
+  const filteredProviders = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return orgData.providers;
+    return orgData.providers.filter(
+      (p) =>
+        p.name?.toLowerCase().includes(q) ||
+        p.unitName?.toLowerCase().includes(q) ||
+        p.email?.toLowerCase().includes(q)
+    );
+  }, [orgData.providers, searchQuery]);
+
+  const filteredOwners = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return orgData.owners;
+    return orgData.owners.filter(
+      (o) =>
+        o.name?.toLowerCase().includes(q) ||
+        o.email?.toLowerCase().includes(q) ||
+        o.address?.toLowerCase().includes(q)
+    );
+  }, [orgData.owners, searchQuery]);
 
   if (authLoading || loading || !authorized) {
     return (
       <div className="min-h-screen bg-[#09090B] text-white flex flex-col items-center justify-center gap-3">
-        <div className="w-8 h-8 border-2 border-zinc-700 border-t-red-600 rounded-full animate-spin" />
-        <p className="font-mono text-xs uppercase tracking-widest text-zinc-500">
-          Verifying System Administrator
-        </p>
+        <div className="w-7 h-7 border-2 border-zinc-800 border-t-red-600 rounded-full animate-spin" />
+        <p className="text-xs text-zinc-500">Loading organization workspace...</p>
       </div>
     );
   }
 
+  const org = orgData.organization;
+  const isPublic = org?.accessMode === 'public';
+
+  const navItems = [
+    { id: 'responders', label: 'Responders', icon: Shield, count: orgData.providers.length },
+    { id: 'users', label: 'Users & Properties', icon: Users, count: orgData.owners.length },
+    { id: 'alerts', label: 'Incidents', icon: AlertTriangle, count: orgData.stats.activeAlerts },
+    { id: 'settings', label: 'Organization Settings', icon: Settings },
+  ];
+
+  const pageHeaderMap = {
+    responders: {
+      title: 'Responders',
+      subtitle: 'Safety personnel and dispatch teams authorized to monitor all sites in this organization.',
+    },
+    users: {
+      title: 'Users & Properties',
+      subtitle: 'Registered property accounts and connected surveillance devices.',
+    },
+    alerts: {
+      title: 'Incidents',
+      subtitle: 'Active alerts, responder status updates, and historical drill records.',
+    },
+    settings: {
+      title: 'Organization Settings',
+      subtitle: 'Control how new users join your network and export connection files for remote desktops.',
+    },
+  };
+
   return (
-    <div className="min-h-screen bg-[#09090B] text-white flex flex-col">
-      {/* Top Bar */}
-      <header className="h-16 px-6 border-b border-zinc-800 bg-[#111114] flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <Link href="/" className="inline-flex items-center gap-2.5 text-white">
-            <BrandMark href={null} />
-          </Link>
-          <span className="text-zinc-700">/</span>
-          <span className="font-mono text-xs uppercase tracking-wider text-red-500 flex items-center gap-1.5">
-            <Shield className="w-3.5 h-3.5" /> System Administration
-          </span>
-        </div>
+    <div className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col lg:flex-row">
+      {/* Left Navigation Sidebar */}
+      <aside className="lg:w-64 lg:min-h-screen bg-[#0D0D10] border-b lg:border-b-0 lg:border-r border-zinc-800/80 flex flex-col justify-between shrink-0">
+        <div>
+          <div className="h-14 px-5 border-b border-zinc-800/80 flex items-center">
+            <BrandMark href="/" />
+          </div>
 
-        <div className="flex items-center gap-3">
-          <span className="hidden md:inline font-mono text-xs text-zinc-400">
-            {currentUser?.email}
-          </span>
-          <button
-            type="button"
-            onClick={() => loadOverview(currentUser, true)}
-            className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-xs font-mono uppercase tracking-wider text-zinc-200 rounded-[2px] flex items-center gap-1.5"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            className="px-3 py-1.5 border border-zinc-800 hover:border-red-800 text-xs font-mono uppercase tracking-wider text-zinc-400 hover:text-red-400 rounded-[2px] flex items-center gap-1.5"
-          >
-            <LogOut className="w-3.5 h-3.5" /> Sign Out
-          </button>
-        </div>
-      </header>
-
-      <main className="p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6 flex-1">
-        {/* Credentials Handoff Banner after Provisioning or Password Reset */}
-        {provisionedCreds && (
-          <div className="border border-emerald-800 bg-emerald-950/25 p-5 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-emerald-400 text-xs font-mono uppercase tracking-wider">
-                <CheckCircle2 className="w-4 h-4" /> Station Credentials Ready for Dispatch Handoff
+          {/* Organization Context Summary */}
+          <div className="px-4 py-4 border-b border-zinc-800/80">
+            <div className="flex items-start gap-2.5">
+              <div className="w-8 h-8 rounded-[4px] bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 text-zinc-300">
+                <Building2 className="w-4 h-4" />
               </div>
-              <p className="text-sm text-white">
-                <strong>{provisionedCreds.stationName}</strong> &mdash; Email:{' '}
-                <code className="bg-black px-1.5 py-0.5 text-zinc-200 font-mono text-xs">
-                  {provisionedCreds.email}
-                </code>{' '}
-                &bull; Password:{' '}
-                <code className="bg-black px-1.5 py-0.5 text-zinc-200 font-mono text-xs">
-                  {provisionedCreds.password}
-                </code>
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={copyCredentials}
-                className="px-3.5 py-2 bg-white text-black text-xs font-mono uppercase tracking-wider font-semibold rounded-[2px] inline-flex items-center gap-1.5"
-              >
-                <Copy className="w-3.5 h-3.5" /> Copy Details
-              </button>
-              <button
-                type="button"
-                onClick={() => setProvisionedCreds(null)}
-                className="p-2 text-zinc-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white truncate">{org?.name || 'Organization'}</p>
+                <div className="flex items-center gap-1.5 mt-0.5 text-xs text-zinc-400">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isPublic ? 'bg-emerald-500' : 'bg-zinc-400'
+                    }`}
+                  />
+                  <span>{isPublic ? 'Public network' : 'Private access'}</span>
+                </div>
+              </div>
             </div>
           </div>
-        )}
 
-        {/* Directory Stats */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 border border-zinc-800 divide-y lg:divide-y-0 lg:divide-x divide-zinc-800 bg-[#111114]">
-          <div className="p-4">
-            <p className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-              Fire Stations (Providers)
-            </p>
-            <p className="mt-1 font-mono text-2xl font-bold text-white">
-              {data.stats.totalProviders ?? data.providers.length}
-            </p>
-          </div>
-          <div className="p-4">
-            <p className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-              Property Owner Accounts
-            </p>
-            <p className="mt-1 font-mono text-2xl font-bold text-white">
-              {data.stats.totalOwners ?? data.owners.length}
-            </p>
-          </div>
-          <div className="p-4">
-            <p className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-              Protected Properties
-            </p>
-            <p className="mt-1 font-mono text-2xl font-bold text-white">
-              {data.stats.totalProperties ?? 0}
-            </p>
-          </div>
-          <div className="p-4">
-            <p className="font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-              Recorded Incidents
-            </p>
-            <p className="mt-1 font-mono text-2xl font-bold text-red-500">
-              {data.stats.totalAlerts ?? 0}
-            </p>
-          </div>
-        </div>
-
-        {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-4">
-          <div className="flex border border-zinc-800 bg-[#111114]">
-            <button
-              type="button"
-              onClick={() => setActiveTab('providers')}
-              className={`px-4 py-2 text-xs font-mono uppercase tracking-wider inline-flex items-center gap-2 ${
-                activeTab === 'providers'
-                  ? 'bg-white text-black font-semibold'
-                  : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <Building2 className="w-3.5 h-3.5" />
-              Fire Stations ({data.providers.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('owners')}
-              className={`px-4 py-2 text-xs font-mono uppercase tracking-wider inline-flex items-center gap-2 ${
-                activeTab === 'owners'
-                  ? 'bg-white text-black font-semibold'
-                  : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5" />
-              User Accounts ({data.owners.length})
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter by name, email, or address..."
-                className="bg-[#111114] border border-zinc-800 focus:border-zinc-500 outline-none pl-9 pr-3 py-2 text-xs text-white rounded-[2px] w-64"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setStationForm((prev) => ({
-                  ...prev,
-                  password: prev.password || generateTempPassword(),
-                }));
-                setShowProvisionModal(true);
-              }}
-              className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-mono uppercase tracking-wider font-semibold rounded-[2px] inline-flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" /> Provision Fire Station
-            </button>
-          </div>
-        </div>
-
-        {/* Tables */}
-        {activeTab === 'providers' ? (
-          filteredProviders.length === 0 ? (
-            <div className="border border-zinc-800 bg-[#111114] p-12 text-center text-sm text-zinc-400">
-              No fire stations match the current filter.
-            </div>
-          ) : (
-            <div className="border border-zinc-800 divide-y divide-zinc-800 bg-[#111114]">
-              {filteredProviders.map((prov) => (
-                <div
-                  key={`${prov.email}-${prov.stationId || 'none'}`}
-                  className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
+          <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeNav === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveNav(item.id)}
+                  className={`flex items-center justify-between gap-3 px-3 py-2 text-sm rounded-[4px] whitespace-nowrap transition-colors ${
+                    active
+                      ? 'bg-zinc-900 text-white font-medium'
+                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/40'
+                  }`}
                 >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2.5">
-                      <h3 className="text-base font-medium text-white">{prov.stationName}</h3>
-                      <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-red-900 bg-red-950/30 text-red-400">
-                        Provider
-                      </span>
-                    </div>
-                    <p className="text-xs text-zinc-400">
-                      {prov.address || 'No physical address on record'}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-zinc-500 pt-1">
-                      <span>Login: {prov.email}</span>
-                      {prov.phone && (
-                        <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3 h-3" /> {prov.phone}
-                        </span>
-                      )}
-                      {prov.coords?.lat != null && (
-                        <span className="inline-flex items-center gap-1">
-                          <MapPin className="w-3 h-3 text-red-500" />
-                          {Number(prov.coords.lat).toFixed(4)}, {Number(prov.coords.lng).toFixed(4)}
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                  <span className="flex items-center gap-2.5">
+                    <Icon className={`w-4 h-4 ${active ? 'text-red-500' : 'text-zinc-500'}`} />
+                    {item.label}
+                  </span>
+                  {typeof item.count === 'number' && (
+                    <span
+                      className={`text-xs tabular-nums ${
+                        item.id === 'alerts' && item.count > 0
+                          ? 'text-red-400 font-semibold'
+                          : 'text-zinc-500'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+        {/* Admin Footer */}
+        <div className="hidden lg:flex items-center justify-between gap-2 p-4 border-t border-zinc-800/80 text-xs">
+          <div className="min-w-0">
+            <p className="font-medium text-zinc-200 truncate">Administrator</p>
+            <p className="text-zinc-500 truncate">{currentUser?.email}</p>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await signOutUser();
+              router.replace('/login');
+            }}
+            className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-900 rounded-[4px] transition-colors"
+            title="Sign out"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Workspace */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Minimal Workspace Topbar */}
+        <header className="h-14 px-6 lg:px-10 border-b border-zinc-800/80 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 text-xs text-zinc-500">
+            <span>{org?.name}</span>
+            <span>/</span>
+            <span className="text-zinc-200 font-medium">{pageHeaderMap[activeNav].title}</span>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => loadOverview(currentUser, true)}
+              className="px-3 py-1.5 text-xs font-medium text-zinc-300 hover:text-white hover:bg-zinc-900 rounded-[4px] transition-colors inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await signOutUser();
+                router.replace('/login');
+              }}
+              className="lg:hidden px-3 py-1.5 text-xs font-medium text-zinc-400 hover:text-white rounded-[4px]"
+            >
+              Sign out
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 px-6 lg:px-10 py-8 max-w-6xl w-full">
+          {/* Page Header Row */}
+          <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-zinc-800/80">
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight text-white">
+                {pageHeaderMap[activeNav].title}
+              </h1>
+              <p className="mt-1 text-sm text-zinc-400">{pageHeaderMap[activeNav].subtitle}</p>
+            </div>
+
+            <div className="flex items-center gap-3">
+              {(activeNav === 'responders' || activeNav === 'users') && (
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search by name or email..."
+                    className="bg-[#111114] border border-zinc-800 focus:border-zinc-600 outline-none pl-9 pr-3 py-1.5 text-sm text-white placeholder:text-zinc-600 rounded-[4px] w-56"
+                  />
+                </div>
+              )}
+
+              {activeNav === 'responders' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResponderForm((p) => ({ ...p, password: p.password || generateTempPassword() }));
+                    setShowResponderModal(true);
+                  }}
+                  className="px-4 py-2 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-medium rounded-[4px] transition-colors inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" /> Add Responder
+                </button>
+              )}
+
+              {activeNav === 'users' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserForm((p) => ({ ...p, password: p.password || generateTempPassword() }));
+                    setShowUserModal(true);
+                  }}
+                  className="px-4 py-2 bg-white hover:bg-zinc-200 text-black text-sm font-medium rounded-[4px] transition-colors inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" /> Add User
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Inline Credential Handoff Alert */}
+          {issuedAccount && (
+            <div className="mt-6 rounded-[4px] border border-emerald-800/70 bg-emerald-950/20 px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 text-xs font-medium text-emerald-400">
+                  <CheckCircle2 className="w-4 h-4" />
+                  {issuedAccount.role} credentials ready for {issuedAccount.label}
+                </div>
+                <p className="text-sm text-zinc-200">
+                  Email: <code className="font-mono text-white">{issuedAccount.email}</code> &middot; Password:{' '}
+                  <code className="font-mono text-white">{issuedAccount.password}</code>
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = `AgniShakti ${issuedAccount.role} Login\nOrganization: ${org?.name}\nEmail: ${issuedAccount.email}\nPassword: ${issuedAccount.password}\nLogin: ${window.location.origin}/login`;
+                    navigator.clipboard?.writeText(txt);
+                    toast.success('Copied login credentials.');
+                  }}
+                  className="px-3 py-1.5 bg-white hover:bg-zinc-200 text-black text-xs font-medium rounded-[4px] inline-flex items-center gap-1.5"
+                >
+                  <Copy className="w-3.5 h-3.5" /> Copy Credentials
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIssuedAccount(null)}
+                  className="p-1.5 text-zinc-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1: Responders Table */}
+          {activeNav === 'responders' && (
+            <div className="mt-6">
+              {filteredProviders.length === 0 ? (
+                <div className="py-16 border border-dashed border-zinc-800 rounded-[4px] text-center px-6">
+                  <Shield className="w-7 h-7 text-zinc-600 mx-auto mb-3" strokeWidth={1.5} />
+                  <h2 className="text-base font-medium text-white">No responders assigned yet</h2>
+                  <p className="mt-1 text-sm text-zinc-400 max-w-md mx-auto">
+                    Add your internal safety crew or municipal fire dispatch account so alerts from any user in {org?.name} escalate directly to them.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResponderForm((p) => ({ ...p, password: p.password || generateTempPassword() }));
+                      setShowResponderModal(true);
+                    }}
+                    className="mt-5 px-4 py-2 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-medium rounded-[4px] inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-4 h-4" /> Add First Responder
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-zinc-800/80 rounded-[4px] bg-[#0D0D10]">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-zinc-800/80 text-xs font-medium text-zinc-400">
+                        <th className="py-3 px-4">Unit / Team</th>
+                        <th className="py-3 px-4">Officer Lead</th>
+                        <th className="py-3 px-4">Login Email</th>
+                        <th className="py-3 px-4">WhatsApp / Phone</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {filteredProviders.map((prov) => (
+                        <tr key={prov.email} className="hover:bg-zinc-900/40 transition-colors">
+                          <td className="py-3.5 px-4 font-medium text-white">{prov.unitName}</td>
+                          <td className="py-3.5 px-4 text-zinc-300">{prov.name}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-300">{prov.email}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-400">
+                            {prov.whatsappNumber || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResetTarget({ email: prov.email, name: prov.unitName, role: 'provider' });
+                                  setNewPassword(generateTempPassword());
+                                }}
+                                className="px-2.5 py-1 text-xs text-zinc-300 hover:text-white border border-zinc-800 hover:border-zinc-600 rounded-[4px] inline-flex items-center gap-1"
+                              >
+                                <KeyRound className="w-3 h-3" /> Password
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveMember(prov.email, 'provider')}
+                                className="p-1.5 text-zinc-500 hover:text-red-400 rounded-[4px]"
+                                title="Remove responder"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: Users & Properties Table */}
+          {activeNav === 'users' && (
+            <div className="mt-6">
+              {filteredOwners.length === 0 ? (
+                <div className="py-16 border border-dashed border-zinc-800 rounded-[4px] text-center px-6">
+                  <Users className="w-7 h-7 text-zinc-600 mx-auto mb-3" strokeWidth={1.5} />
+                  <h2 className="text-base font-medium text-white">No property users enrolled yet</h2>
+                  <p className="mt-1 text-sm text-zinc-400 max-w-md mx-auto">
+                    {isPublic
+                      ? `Share join code ${org?.orgCode || ''} with property owners so they can enroll from the sign-in screen, or add accounts directly here.`
+                      : 'Provision a user account and assign its protected property location.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserForm((p) => ({ ...p, password: p.password || generateTempPassword() }));
+                      setShowUserModal(true);
+                    }}
+                    className="mt-5 px-4 py-2 bg-white hover:bg-zinc-200 text-black text-sm font-medium rounded-[4px] inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-4 h-4" /> Add First User
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-zinc-800/80 rounded-[4px] bg-[#0D0D10]">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-zinc-800/80 text-xs font-medium text-zinc-400">
+                        <th className="py-3 px-4">User / Site Lead</th>
+                        <th className="py-3 px-4">Login Email</th>
+                        <th className="py-3 px-4">Property Location</th>
+                        <th className="py-3 px-4">Cameras</th>
+                        <th className="py-3 px-4">WhatsApp</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {filteredOwners.map((usr) => (
+                        <tr key={usr.email} className="hover:bg-zinc-900/40 transition-colors">
+                          <td className="py-3.5 px-4 font-medium text-white">{usr.name}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-300">{usr.email}</td>
+                          <td className="py-3.5 px-4 text-zinc-300 max-w-xs truncate">
+                            {usr.address || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-zinc-300 tabular-nums">{usr.cameraCount}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-400">
+                            {usr.whatsappNumber || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResetTarget({ email: usr.email, name: usr.name, role: 'owner' });
+                                  setNewPassword(generateTempPassword());
+                                }}
+                                className="px-2.5 py-1 text-xs text-zinc-300 hover:text-white border border-zinc-800 hover:border-zinc-600 rounded-[4px] inline-flex items-center gap-1"
+                              >
+                                <KeyRound className="w-3 h-3" /> Password
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveMember(usr.email, 'owner')}
+                                className="p-1.5 text-zinc-500 hover:text-red-400 rounded-[4px]"
+                                title="Remove user"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: Incidents Log */}
+          {activeNav === 'alerts' && (
+            <div className="mt-6">
+              {orgData.alerts.length === 0 ? (
+                <div className="py-16 border border-dashed border-zinc-800 rounded-[4px] text-center px-6">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-500/80 mx-auto mb-3" strokeWidth={1.5} />
+                  <h2 className="text-base font-medium text-white">No incidents reported</h2>
+                  <p className="mt-1 text-sm text-zinc-400 max-w-md mx-auto">
+                    All protected cameras across {org?.name} are currently clear. Escalated hazards and mock drills will appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-zinc-800/80 rounded-[4px] bg-[#0D0D10]">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-zinc-800/80 text-xs font-medium text-zinc-400">
+                        <th className="py-3 px-4">Type</th>
+                        <th className="py-3 px-4">Property</th>
+                        <th className="py-3 px-4">Account</th>
+                        <th className="py-3 px-4">Hazard</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4">Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {orgData.alerts.map((al) => (
+                        <tr key={al.alertId} className="hover:bg-zinc-900/40">
+                          <td className="py-3.5 px-4">
+                            <span className="inline-flex items-center gap-2 text-xs font-medium">
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  al.isMockDrill ? 'bg-amber-400' : 'bg-red-500'
+                                }`}
+                              />
+                              <span className={al.isMockDrill ? 'text-amber-300' : 'text-red-400'}>
+                                {al.isMockDrill ? 'Mock Drill' : 'Real Incident'}
+                              </span>
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 text-white">{al.address}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-400">{al.ownerEmail}</td>
+                          <td className="py-3.5 px-4 capitalize text-zinc-300">{al.className}</td>
+                          <td className="py-3.5 px-4 font-mono text-xs text-zinc-200">{al.status}</td>
+                          <td className="py-3.5 px-4 text-xs text-zinc-500">{formatTime(al.createdAt)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: Organization Settings */}
+          {activeNav === 'settings' && (
+            <div className="mt-8 space-y-10 max-w-3xl">
+              {/* Enrollment Policy */}
+              <section className="space-y-4">
+                <div>
+                  <h2 className="text-base font-medium text-white">Enrollment Policy</h2>
+                  <p className="text-sm text-zinc-400 mt-0.5">
+                    Choose whether users can join this organization themselves or must be created by an administrator.
+                  </p>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setAccessMode('private')}
+                    className={`p-4 text-left border rounded-[4px] transition-colors ${
+                      !isPublic
+                        ? 'border-red-600 bg-red-950/15'
+                        : 'border-zinc-800 bg-[#0D0D10] hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 text-sm font-medium text-white">
+                        <Lock className="w-4 h-4 text-zinc-400" /> Private
+                      </span>
+                      {!isPublic && <Check className="w-4 h-4 text-red-500" />}
+                    </div>
+                    <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed">
+                      Closed organization. Only administrators can add property users and responders.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAccessMode('public')}
+                    className={`p-4 text-left border rounded-[4px] transition-colors ${
+                      isPublic
+                        ? 'border-emerald-600 bg-emerald-950/15'
+                        : 'border-zinc-800 bg-[#0D0D10] hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 text-sm font-medium text-white">
+                        <Globe className="w-4 h-4 text-emerald-400" /> Public Network
+                      </span>
+                      {isPublic && <Check className="w-4 h-4 text-emerald-400" />}
+                    </div>
+                    <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed">
+                      Property users can register via the sign-in screen. Responder accounts stay admin-only.
+                    </p>
+                  </button>
+                </div>
+
+                {org?.orgCode && (
+                  <div className="pt-2 flex items-center justify-between p-4 border border-zinc-800/80 bg-[#0D0D10] rounded-[4px]">
+                    <div>
+                      <p className="text-xs font-medium text-zinc-300">Organization Join Code</p>
+                      <p className="font-mono text-sm text-white mt-0.5">{org.orgCode}</p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
-                        setResetTarget(prov);
-                        setNewPassword(generateTempPassword());
+                        navigator.clipboard?.writeText(org.orgCode);
+                        setCopiedCode(true);
+                        toast.success('Copied join code.');
+                        setTimeout(() => setCopiedCode(false), 2000);
                       }}
-                      className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-xs font-mono uppercase tracking-wider text-zinc-200 rounded-[2px] inline-flex items-center gap-1.5"
+                      className="px-3 py-1.5 border border-zinc-700 hover:bg-zinc-900 text-xs font-medium text-white rounded-[4px] inline-flex items-center gap-1.5"
                     >
-                      <KeyRound className="w-3.5 h-3.5" /> Reset Password
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteProvider(prov)}
-                      className="p-2 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-400 rounded-[2px]"
-                      title="Revoke Station Account"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedCode ? 'Copied' : 'Copy Code'}
                     </button>
                   </div>
-                </div>
-              ))}
-            </div>
-          )
-        ) : filteredOwners.length === 0 ? (
-          <div className="border border-zinc-800 bg-[#111114] p-12 text-center text-sm text-zinc-400">
-            No user accounts match the current filter.
-          </div>
-        ) : (
-          <div className="overflow-x-auto border border-zinc-800 bg-[#111114]">
-            <table className="w-full text-left border-collapse text-sm">
-              <thead>
-                <tr className="border-b border-zinc-800 bg-[#09090B] font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-                  <th className="p-4">Name</th>
-                  <th className="p-4">Email</th>
-                  <th className="p-4">WhatsApp Contact</th>
-                  <th className="p-4">Properties</th>
-                  <th className="p-4">Role</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800">
-                {filteredOwners.map((owner) => (
-                  <tr key={owner.email} className="hover:bg-zinc-900/40">
-                    <td className="p-4 font-medium text-white">{owner.name || 'Unnamed User'}</td>
-                    <td className="p-4 font-mono text-xs text-zinc-300">{owner.email}</td>
-                    <td className="p-4 font-mono text-xs text-zinc-400">
-                      {owner.whatsappNumber || 'Not configured'}
-                    </td>
-                    <td className="p-4 font-mono text-xs text-white">{owner.propertyCount}</td>
-                    <td className="p-4">
-                      <span className="font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 border border-zinc-700 text-zinc-300">
-                        Property Owner
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </main>
+                )}
+              </section>
 
-      {/* Provision Fire Station Modal */}
-      {showProvisionModal && (
+              {/* Desktop Connection Export */}
+              <section className="pt-8 border-t border-zinc-800/80 space-y-4">
+                <div>
+                  <h2 className="text-base font-medium text-white">Desktop Node Connection</h2>
+                  <p className="text-sm text-zinc-400 mt-0.5">
+                    Share this server address or connection file with staff and property monitors so their local software connects to your workspace.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Link2 className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="url"
+                      value={hubUrlExport}
+                      onChange={(e) => setHubUrlExport(e.target.value)}
+                      placeholder="https://safety.yourcompany.com"
+                      className="w-full bg-[#0D0D10] border border-zinc-800 focus:border-zinc-500 outline-none pl-9 pr-3 py-2 text-sm font-mono text-white rounded-[4px]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadConnectFile}
+                    className="px-4 py-2 bg-white hover:bg-zinc-200 text-black text-sm font-medium rounded-[4px] inline-flex items-center justify-center gap-2 shrink-0"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download Connect File
+                  </button>
+                </div>
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Modal: Add Responder */}
+      {showResponderModal && (
         <div
-          className="fixed inset-0 bg-black/85 z-40 flex items-center justify-center p-4"
-          onClick={(e) => e.target === e.currentTarget && setShowProvisionModal(false)}
+          className="fixed inset-0 bg-black/80 backdrop-blur-xs z-40 flex items-center justify-center p-4"
+          onClick={(e) => e.target === e.currentTarget && setShowResponderModal(false)}
         >
-          <div className="w-full max-w-xl bg-[#111114] border border-zinc-800 rounded-[2px] overflow-hidden">
-            <div className="px-6 py-4 bg-[#09090B] border-b border-zinc-800 flex items-center justify-between">
-              <div>
-                <p className="font-mono text-[10px] uppercase tracking-widest text-red-500">
-                  Admin Provisioning
-                </p>
-                <h2 className="text-base font-semibold text-white">
-                  Create Fire Station &amp; Login Credentials
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowProvisionModal(false)}
-                className="text-zinc-400 hover:text-white"
-              >
+          <div className="w-full max-w-lg bg-[#111114] border border-zinc-800 rounded-[4px] overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Add Responder Account</h2>
+              <button type="button" onClick={() => setShowResponderModal(false)} className="text-zinc-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <form onSubmit={handleProvisionStation} className="p-6 space-y-4">
+            <form onSubmit={handleProvisionResponder} className="p-6 space-y-4">
               <div className="grid sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Fire Station Name
-                  </label>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Unit / Team Name</label>
                   <input
                     type="text"
-                    value={stationForm.stationName}
-                    onChange={(e) =>
-                      setStationForm({ ...stationForm, stationName: e.target.value })
-                    }
-                    placeholder="Sector 14 Fire HQ"
+                    value={responderForm.unitName}
+                    onChange={(e) => setResponderForm({ ...responderForm, unitName: e.target.value })}
+                    placeholder="Campus Safety Desk"
                     required
-                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm text-white rounded-[2px]"
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
                   />
                 </div>
                 <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Duty Officer / Lead Name
-                  </label>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Officer Lead</label>
                   <input
                     type="text"
-                    value={stationForm.officerName}
-                    onChange={(e) =>
-                      setStationForm({ ...stationForm, officerName: e.target.value })
-                    }
-                    placeholder="Station Commander"
+                    value={responderForm.name}
+                    onChange={(e) => setResponderForm({ ...responderForm, name: e.target.value })}
+                    placeholder="Duty Lead"
                     required
-                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm text-white rounded-[2px]"
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
                   />
                 </div>
               </div>
-
               <div className="grid sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Provisioned Login Email
-                  </label>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Email Address</label>
                   <input
                     type="email"
-                    value={stationForm.email}
-                    onChange={(e) => setStationForm({ ...stationForm, email: e.target.value })}
-                    placeholder="dispatch-sector14@fire.org"
+                    value={responderForm.email}
+                    onChange={(e) => setResponderForm({ ...responderForm, email: e.target.value })}
+                    placeholder="safety@company.com"
                     required
-                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm text-white rounded-[2px]"
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
                   />
                 </div>
-
                 <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Initial Password
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={stationForm.password}
-                      onChange={(e) =>
-                        setStationForm({ ...stationForm, password: e.target.value })
-                      }
-                      placeholder="Minimum 6 chars"
-                      required
-                      className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm font-mono text-white rounded-[2px]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setStationForm({ ...stationForm, password: generateTempPassword() })
-                      }
-                      className="px-2.5 border border-zinc-800 hover:bg-zinc-900 text-[10px] font-mono uppercase text-zinc-300 shrink-0"
-                    >
-                      Gen
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Emergency Contact Number
-                  </label>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Temporary Password</label>
                   <input
-                    type="tel"
-                    value={stationForm.stationPhone}
-                    onChange={(e) =>
-                      setStationForm({ ...stationForm, stationPhone: e.target.value })
-                    }
-                    placeholder="+9198..."
+                    type="text"
+                    value={responderForm.password}
+                    onChange={(e) => setResponderForm({ ...responderForm, password: e.target.value })}
                     required
-                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm font-mono text-white rounded-[2px]"
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm font-mono text-white rounded-[4px]"
                   />
                 </div>
-
-                <div>
-                  <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Station GPS Coordinates
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowLocationPicker(true)}
-                    className="w-full py-2 px-3 bg-[#09090B] hover:bg-zinc-900 border border-zinc-800 text-left text-xs font-mono flex items-center justify-between rounded-[2px]"
-                  >
-                    <span className="truncate text-zinc-300">
-                      {stationForm.coords
-                        ? `${stationForm.coords.lat.toFixed(4)}, ${stationForm.coords.lng.toFixed(4)}`
-                        : 'Select Coordinates'}
-                    </span>
-                    <span className="text-red-400 uppercase ml-2 shrink-0">Locate</span>
-                  </button>
-                </div>
               </div>
-
               <div>
-                <label className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                  Station Street Address
-                </label>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">WhatsApp / Phone Number</label>
                 <input
-                  type="text"
-                  value={stationForm.stationAddress}
+                  type="tel"
+                  value={responderForm.whatsappNumber}
                   onChange={(e) =>
-                    setStationForm({ ...stationForm, stationAddress: e.target.value })
+                    setResponderForm({ ...responderForm, whatsappNumber: e.target.value, phone: e.target.value })
                   }
-                  placeholder="Block C, Industrial Estate"
+                  placeholder="+91..."
                   required
-                  className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-400 outline-none px-3 py-2 text-sm text-white rounded-[2px]"
+                  className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm font-mono text-white rounded-[4px]"
                 />
               </div>
-
               <div className="flex justify-end gap-2 pt-3 border-t border-zinc-800">
                 <button
                   type="button"
-                  onClick={() => setShowProvisionModal(false)}
-                  className="px-4 py-2 border border-zinc-800 text-zinc-300 text-xs rounded-[2px]"
+                  onClick={() => setShowResponderModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-zinc-400 hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white text-xs font-medium rounded-[2px] inline-flex items-center gap-1.5"
+                  className="px-4 py-2 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-medium rounded-[4px] inline-flex items-center gap-1.5"
                 >
                   {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  Provision Station &amp; Credentials
+                  Create Responder
                 </button>
               </div>
             </form>
@@ -744,48 +1035,164 @@ export default function AdminConsolePage() {
         </div>
       )}
 
-      {/* Reset Password Modal */}
+      {/* Modal: Add Property User */}
+      {showUserModal && (
+        <div
+          className="fixed inset-0 bg-black/80 backdrop-blur-xs z-40 flex items-center justify-center p-4"
+          onClick={(e) => e.target === e.currentTarget && setShowUserModal(false)}
+        >
+          <div className="w-full max-w-lg bg-[#111114] border border-zinc-800 rounded-[4px] overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Add Property User</h2>
+              <button type="button" onClick={() => setShowUserModal(false)} className="text-zinc-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleProvisionUser} className="p-6 space-y-4">
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Full Name</label>
+                  <input
+                    type="text"
+                    value={userForm.name}
+                    onChange={(e) => setUserForm({ ...userForm, name: e.target.value })}
+                    placeholder="Warehouse Wing B"
+                    required
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">WhatsApp Alert Number</label>
+                  <input
+                    type="tel"
+                    value={userForm.whatsappNumber}
+                    onChange={(e) => setUserForm({ ...userForm, whatsappNumber: e.target.value })}
+                    placeholder="+91..."
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm font-mono text-white rounded-[4px]"
+                  />
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Email Address</label>
+                  <input
+                    type="email"
+                    value={userForm.email}
+                    onChange={(e) => setUserForm({ ...userForm, email: e.target.value })}
+                    placeholder="wing-b@company.com"
+                    required
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Temporary Password</label>
+                  <input
+                    type="text"
+                    value={userForm.password}
+                    onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+                    required
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm font-mono text-white rounded-[4px]"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">Property Address</label>
+                <input
+                  type="text"
+                  value={userForm.address}
+                  onChange={(e) => setUserForm({ ...userForm, address: e.target.value })}
+                  placeholder="Block B, East Gate"
+                  required
+                  className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
+                />
+              </div>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Coordinates</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowLocationPicker(true)}
+                    className="w-full py-2 px-3 bg-[#09090B] border border-zinc-800 text-left text-xs font-mono text-zinc-300 flex items-center justify-between rounded-[4px]"
+                  >
+                    <span className="truncate flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                      {userForm.coords
+                        ? `${userForm.coords.lat.toFixed(4)}, ${userForm.coords.lng.toFixed(4)}`
+                        : 'Select on map'}
+                    </span>
+                  </button>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">Abort PIN (Optional)</label>
+                  <input
+                    type="password"
+                    value={userForm.monitorPassword}
+                    onChange={(e) => setUserForm({ ...userForm, monitorPassword: e.target.value })}
+                    placeholder="Optional PIN"
+                    className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm text-white rounded-[4px]"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setShowUserModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-zinc-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-white hover:bg-zinc-200 text-black text-sm font-medium rounded-[4px] inline-flex items-center gap-1.5"
+                >
+                  {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Create User
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Reset Password */}
       {resetTarget && (
         <div
-          className="fixed inset-0 bg-black/85 z-40 flex items-center justify-center p-4"
+          className="fixed inset-0 bg-black/80 backdrop-blur-xs z-40 flex items-center justify-center p-4"
           onClick={(e) => e.target === e.currentTarget && setResetTarget(null)}
         >
-          <div className="w-full max-w-md bg-[#111114] border border-zinc-800 rounded-[2px] overflow-hidden">
-            <div className="px-6 py-4 bg-[#09090B] border-b border-zinc-800 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">Reset Station Password</h2>
-              <button
-                type="button"
-                onClick={() => setResetTarget(null)}
-                className="text-zinc-400 hover:text-white"
-              >
+          <div className="w-full max-w-md bg-[#111114] border border-zinc-800 rounded-[4px] overflow-hidden">
+            <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Reset Password</h2>
+              <button type="button" onClick={() => setResetTarget(null)} className="text-zinc-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <form onSubmit={handleResetPassword} className="p-6 space-y-4">
-              <p className="text-xs text-zinc-400">
-                Set a new login password for <strong className="text-white">{resetTarget.stationName}</strong> ({resetTarget.email}).
+              <p className="text-sm text-zinc-400">
+                Enter a new temporary password for <strong className="text-white">{resetTarget.name}</strong> ({resetTarget.email}).
               </p>
               <input
                 type="text"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
-                className="w-full bg-[#09090B] border border-zinc-800 px-3 py-2 text-sm font-mono text-white rounded-[2px]"
+                className="w-full bg-[#09090B] border border-zinc-800 focus:border-zinc-500 outline-none px-3 py-2 text-sm font-mono text-white rounded-[4px]"
               />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setResetTarget(null)}
-                  className="px-4 py-2 border border-zinc-800 text-zinc-300 text-xs rounded-[2px]"
+                  className="px-4 py-2 text-xs font-medium text-zinc-400 hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={resetting}
-                  className="px-4 py-2 bg-white text-black text-xs font-semibold rounded-[2px]"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-white hover:bg-zinc-200 text-black text-sm font-medium rounded-[4px]"
                 >
-                  {resetting ? 'Updating...' : 'Save Password'}
+                  Save Password
                 </button>
               </div>
             </form>
@@ -795,9 +1202,9 @@ export default function AdminConsolePage() {
 
       {showLocationPicker && (
         <LocationPicker
-          initialLocation={stationForm.coords}
+          initialLocation={userForm.coords}
           onLocationSelect={(loc) => {
-            setStationForm((prev) => ({
+            setUserForm((prev) => ({
               ...prev,
               coords: { lat: loc.latitude, lng: loc.longitude },
             }));

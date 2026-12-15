@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { Camera, CheckSquare, Loader2, RefreshCw, Square, Video, X } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { apiFetch } from '@/lib/apiFetch';
 
 /**
  * CameraDiscoveryModal — Enumerates all locally attached optical devices, lets users
@@ -92,7 +93,7 @@ export default function CameraDiscoveryModal({ houses, defaultHouseId, existingC
     let addedCount = 0;
     try {
       for (const cam of chosen) {
-        const res = await fetch('/api/cameras', {
+        const res = await apiFetch('/api/cameras', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -127,7 +128,7 @@ export default function CameraDiscoveryModal({ houses, defaultHouseId, existingC
     }
     setSubmitting(true);
     try {
-      const res = await fetch('/api/cameras', {
+      const res = await apiFetch('/api/cameras', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

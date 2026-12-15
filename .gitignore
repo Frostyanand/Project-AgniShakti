@@ -18,6 +18,8 @@ src/ai_backend/temp_videos/
 *.jpg
 # Large files (handle with Git LFS or keep out of repo)
 *.pt
+*.onnx
+*.engine
 *.mp4
 
 # Archives & Node
@@ -60,5 +62,9 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# Training workspace & large model artifacts
+# Local runtime org / firebase credential files
+config/
+*-firebase-adminsdk-*.json
 fire-smoke_Training/
+src/ai_backend/models/
+dist/
