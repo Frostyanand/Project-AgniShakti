@@ -1,15 +1,35 @@
 // src/backend/backend.js
-// Server-side backend helper functions for Agnishakti
-// Use only from server (API routes or Node.js process).
-import { GoogleGenAI } from "@google/genai";
-import { db } from "@/lib/firebase"; // your firebase admin firestore instance
+// Server-side backend helper functions for AgniShakti
+import { db } from "@/lib/firebase";
 import admin from "firebase-admin";
 import bcrypt from "bcryptjs";
-import nodemailer from "nodemailer";
 import fs from "fs";
 import path from "path";
+import { buildAlertMessage } from "@/lib/whatsapp";
+import { isEmailInAdminEnv, normalizeRole } from "@/lib/roles";
 
-const DEFAULT_SNAPSHOT_TTL_SEC = 60 * 60 * 24 * 7; // 7 days signed url expiry
+const DEFAULT_SNAPSHOT_TTL_SEC = 60 * 60 * 24 * 7;
+export const ACTIVE_ALERT_STATUSES = [
+  "PENDING",
+  "CONFIRMED_BY_AI",
+  "CONFIRMED_BY_GEMINI",
+  "SENDING_NOTIFICATIONS",
+  "NOTIFIED_COOLDOWN",
+  "DISPATCHED",
+  "EN_ROUTE",
+  "ON_SCENE",
+];
+export const PROVIDER_VISIBLE_STATUSES = [
+  "CONFIRMED_BY_AI",
+  "CONFIRMED_BY_GEMINI",
+  "SENDING_NOTIFICATIONS",
+  "NOTIFIED_COOLDOWN",
+  "DISPATCHED",
+  "EN_ROUTE",
+  "ON_SCENE",
+  "RESOLVED",
+  "FALSE_ALARM",
+];
 
 /** --------------------------
  * Helper utilities
@@ -54,6 +74,52 @@ function getStorageBucket() {
   return admin.storage().bucket(); // default
 }
 
+/**
+ * Upload a snapshot from the Python AI service to Firebase Storage.
+ * Makes the file publicly readable and returns a permanent public URL.
+ *
+ * @param {string} imageId   - Filename like "uuid.jpg" stored in Python's saved_snapshots/
+ * @param {string} alertId   - Alert document ID (used to namespace the path in Storage)
+ * @returns {Promise<string>} - Public URL: https://storage.googleapis.com/{bucket}/snapshots/{alertId}/{imageId}
+ */
+export async function uploadSnapshotToFirebaseStorage(imageId, alertId) {
+  if (!imageId || !alertId) {
+    throw new Error("[Storage] imageId and alertId are required");
+  }
+
+  try {
+    const bucket = getStorageBucket();
+    const pythonUrl = `${process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000"}/snapshots/${imageId}`;
+
+    // Fetch the image from the Python AI service
+    const response = await fetch(pythonUrl, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) {
+      throw new Error(`[Storage] Failed to fetch snapshot from Python: HTTP ${response.status}`);
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+
+    // Upload to Firebase Storage at: snapshots/{alertId}/{imageId}
+    const destPath = `snapshots/${alertId}/${imageId}`;
+    const file = bucket.file(destPath);
+
+    await file.save(buffer, {
+      contentType: "image/jpeg",
+      public: true, // Make the file publicly readable
+      metadata: {
+        cacheControl: "public, max-age=3600",
+        metadata: { alertId, imageId, uploadedAt: new Date().toISOString() },
+      },
+    });
+
+    const publicUrl = `https://storage.googleapis.com/${bucket.name}/${destPath}`;
+    console.log(`[Storage] ✅ Snapshot uploaded: ${publicUrl}`);
+    return publicUrl;
+  } catch (err) {
+    console.error(`[Storage] ❌ Failed to upload snapshot ${imageId}:`, err.message);
+    throw err;
+  }
+}
+
 /** Save base64 JPEG locally in /public/uploads and return URL */
 export async function uploadSnapshotBase64({ base64Image, destinationPath }) {
   if (!base64Image || !destinationPath) throw new Error("Missing snapshot or path");
@@ -73,12 +139,14 @@ export async function uploadSnapshotBase64({ base64Image, destinationPath }) {
   return `/uploads/${safeFileName}`;
 }
 
-/** Nodemailer transport (reads env vars) */
-function getMailTransporter() {
+/** Nodemailer transport (lazy-loaded to avoid cold startup overhead) */
+async function getMailTransporter() {
   if (!process.env.SMTP_HOST || !process.env.SMTP_USER) {
     throw new Error("SMTP env vars not configured (SMTP_HOST/SMTP_USER)");
   }
-  const transporter = nodemailer.createTransport({
+  const nodemailerMod = await import("nodemailer");
+  const nodemailer = nodemailerMod.default || nodemailerMod;
+  return nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: parseInt(process.env.SMTP_PORT || "587", 10),
     secure: (process.env.SMTP_SECURE || "false").toLowerCase() === "true",
@@ -87,7 +155,6 @@ function getMailTransporter() {
       pass: process.env.SMTP_PASS,
     },
   });
-  return transporter;
 }
 
 /**
@@ -130,7 +197,7 @@ function getPublicImageUrl(imageUrl) {
 
 /** send alert email to owner and provider (one mail per recipient) */
 export async function sendAlertEmail({ toEmail, subject, textBody, htmlBody, imageUrl }) {
-  const transporter = getMailTransporter();
+  const transporter = await getMailTransporter();
   const from = process.env.EMAIL_FROM || process.env.SMTP_USER;
 
   const mailOptions = {
@@ -164,42 +231,21 @@ export async function sendAlertEmail({ toEmail, subject, textBody, htmlBody, ima
  * - Firestore collections are automatically created on first write
  */
 export async function registerUser({ name, email, role = "owner" }) {
-  try {
-    console.log('registerUser called with:', { name, email, role });
-    const safeEmail = normalizeEmail(email);
-    console.log('Normalized email:', safeEmail);
+  const safeEmail = normalizeEmail(email);
+  const canonicalRole = isEmailInAdminEnv(safeEmail) ? "admin" : normalizeRole(role);
+  const userRef = db.collection("users").doc(safeEmail);
+  const existingUser = await userRef.get();
 
-    const userRef = db.collection("users").doc(safeEmail);
-
-    // Check if user already exists
-    console.log('Checking if user exists...');
-    const existingUser = await userRef.get();
-    console.log('User exists:', existingUser.exists);
-
-    const data = {
-      name: name || "",
-      email: safeEmail,
-      role,
-    };
-
-    // Only set createdAt if this is a new user
-    if (!existingUser.exists) {
-      data.createdAt = admin.firestore.FieldValue.serverTimestamp();
-      console.log('New user - setting createdAt');
-    } else {
-      console.log('Existing user - preserving createdAt');
-    }
-
-    console.log('Writing user data to Firestore...');
-    await userRef.set(data, { merge: true });
-    console.log('User document written successfully');
-
-    return { success: true, email: safeEmail };
-  } catch (error) {
-    console.error('registerUser failed:', error.message);
-    console.error('Stack:', error.stack);
-    throw error;
+  const data = {
+    name: name || "",
+    email: safeEmail,
+    role: canonicalRole,
+  };
+  if (!existingUser.exists) {
+    data.createdAt = admin.firestore.FieldValue.serverTimestamp();
   }
+  await userRef.set(data, { merge: true });
+  return { success: true, email: safeEmail, name: data.name, role: canonicalRole };
 }
 
 /**
@@ -208,8 +254,25 @@ export async function registerUser({ name, email, role = "owner" }) {
 export async function getUserByEmail(email) {
   const safeEmail = normalizeEmail(email);
   const doc = await db.collection("users").doc(safeEmail).get();
-  if (!doc.exists) return null;
-  return doc.data();
+  if (!doc.exists) {
+    if (isEmailInAdminEnv(safeEmail)) {
+      const bootstrap = {
+        name: safeEmail.split("@")[0],
+        email: safeEmail,
+        role: "admin",
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      await db.collection("users").doc(safeEmail).set(bootstrap, { merge: true });
+      return bootstrap;
+    }
+    return null;
+  }
+  const data = doc.data();
+  const canonicalRole = isEmailInAdminEnv(safeEmail) ? "admin" : normalizeRole(data.role);
+  if (canonicalRole !== data.role) {
+    await db.collection("users").doc(safeEmail).set({ role: canonicalRole }, { merge: true });
+  }
+  return { ...data, role: canonicalRole };
 }
 
 /**
@@ -462,42 +525,19 @@ export async function addFireStation(station) {
  * - Links station to provider in user's assignedStations array
  */
 export async function registerFireStation({ email, name, stationName, stationAddress, stationPhone, coords }) {
-  try {
-    console.log('=== registerFireStation called ===');
-    console.log('Input params:', { email, name, stationName, stationAddress, stationPhone, coords });
+  const safeEmail = normalizeEmail(email);
+  await registerUser({ name, email: safeEmail, role: "provider" });
 
-    // Create or update user as provider (users collection auto-created on first write)
-    console.log('Step 1: Creating/updating user as provider...');
-    const userResult = await registerUser({ name, email, role: 'provider' });
-    console.log('User created/updated:', userResult);
-
-    // Create fire station document (fireStations collection auto-created on first write)
-    console.log('Step 2: Creating fire station document...');
-    const stationData = {
-      name: stationName,
-      address: stationAddress,
-      phone: stationPhone,
-      email: normalizeEmail(email),
-      coords
-    };
-    console.log('Station data:', stationData);
-    const { stationId } = await addFireStation(stationData);
-    console.log('Fire station created with ID:', stationId);
-
-    // Link station to provider's assignedStations array
-    console.log('Step 3: Linking station to provider...');
-    await assignStationToProvider(email, stationId);
-    console.log('Station linked to provider successfully');
-
-    const result = { success: true, userEmail: normalizeEmail(email), stationId };
-    console.log('=== registerFireStation completed successfully ===', result);
-    return result;
-  } catch (error) {
-    console.error('=== registerFireStation failed ===');
-    console.error('Error:', error.message);
-    console.error('Stack:', error.stack);
-    throw error;
-  }
+  const stationData = {
+    name: stationName,
+    address: stationAddress,
+    phone: stationPhone,
+    email: safeEmail,
+    coords,
+  };
+  const { stationId } = await addFireStation(stationData);
+  await assignStationToProvider(safeEmail, stationId);
+  return { success: true, userEmail: safeEmail, stationId };
 }
 
 /**
@@ -541,17 +581,12 @@ export async function getProviderAssignedStations(providerEmail) {
  * getProviderDashboardData(providerEmail)
  */
 export async function getProviderDashboardData(providerEmail) {
-  const stationIds = await getProviderAssignedStations(providerEmail);
-  /* 
-   * MERGED LOGIC:
-   * 1. Get alerts for houses assigned to provider's stations strategy
-   * 2. Get alerts where provider was explicitly dispatched (dynamic strategy)
-   */
+  const safeProviderEmail = normalizeEmail(providerEmail);
+  const stationIds = await getProviderAssignedStations(safeProviderEmail);
 
   const houses = [];
   const alertsByHouse = {};
 
-  // 1. Process Static Alerts (by houseId) - ONLY if stations assigned
   if (stationIds && stationIds.length > 0) {
     const chunkSize = 10;
     for (let i = 0; i < stationIds.length; i += chunkSize) {
@@ -566,7 +601,7 @@ export async function getProviderDashboardData(providerEmail) {
         const chunk = houseIds.slice(i, i + chunkSize);
         const alertsSnap = await db.collection("alerts")
           .where("houseId", "in", chunk)
-          .where("status", "in", ["CONFIRMED_BY_GEMINI", "SENDING_NOTIFICATIONS", "NOTIFIED_COOLDOWN", "DISPATCHED"])
+          .where("status", "in", PROVIDER_VISIBLE_STATUSES)
           .get();
         alertsSnap.forEach((a) => {
           const ad = a.data();
@@ -577,46 +612,52 @@ export async function getProviderDashboardData(providerEmail) {
     }
   }
 
-  // 2. Process Dynamic Dispatched Alerts (Explicitly dispatched to this provider)
-  const safeProviderEmail = normalizeEmail(providerEmail);
-  console.log(`[NEXT_BACKEND] [Dashboard] Checking dispatched alerts for: ${safeProviderEmail}`);
-
   try {
     const dispatchedSnap = await db.collection("alerts")
       .where("dispatchedEmails", "array-contains", safeProviderEmail)
-      .where("status", "==", "DISPATCHED")
       .get();
-
-    console.log(`[NEXT_BACKEND] [Dashboard] Found ${dispatchedSnap.size} dynamic dispatched alerts.`);
 
     for (const doc of dispatchedSnap.docs) {
       const alert = doc.data();
-      console.log(`[NEXT_BACKEND] [Dashboard] Processing dynamic alert: ${alert.alertId} for house ${alert.houseId}`);
+      if (!PROVIDER_VISIBLE_STATUSES.includes(alert.status)) continue;
 
-      // Add alert to map (deduplicate if already found via static assignment)
       alertsByHouse[alert.houseId] = alertsByHouse[alert.houseId] || [];
-      const exists = alertsByHouse[alert.houseId].find(a => a.alertId === alert.alertId);
-      if (!exists) {
+      if (!alertsByHouse[alert.houseId].find((a) => a.alertId === alert.alertId)) {
         alertsByHouse[alert.houseId].push(alert);
       }
 
-      // Ensure we have the house logic. If the house wasn't fetched via static assignment, fetch it now.
-      const houseExists = houses.find(h => h.houseId === alert.houseId);
-      if (!houseExists) {
-        console.log(`[NEXT_BACKEND] [Dashboard] Dynamic house ${alert.houseId} not in static list. Fetching...`);
+      if (!houses.find((h) => h.houseId === alert.houseId)) {
         const houseDoc = await db.collection("houses").doc(alert.houseId).get();
         if (houseDoc.exists) {
           houses.push(houseDoc.data());
-        } else {
-          console.warn(`[NEXT_BACKEND] [Dashboard] House ${alert.houseId} matches alert but document not found.`);
         }
       }
     }
   } catch (err) {
-    console.error("[NEXT_BACKEND] [Dashboard] Error fetching dispatched alerts:", err);
+    console.error("[NEXT_BACKEND] Error fetching dispatched alerts:", err.message);
   }
 
-  return houses.map((h) => ({ ...h, activeAlerts: alertsByHouse[h.houseId] || [] }));
+  // Enrich houses with owner contact info once server-side so Provider incident view opens instantly
+  const uniqueOwners = [...new Set(houses.map((h) => h.ownerEmail).filter(Boolean))];
+  const ownerMap = {};
+  if (uniqueOwners.length > 0) {
+    const ownerDocs = await Promise.all(
+      uniqueOwners.map((em) => db.collection("users").doc(normalizeEmail(em)).get())
+    );
+    ownerDocs.forEach((d) => {
+      if (d.exists) ownerMap[d.id] = d.data();
+    });
+  }
+
+  return houses.map((h) => {
+    const owner = h.ownerEmail ? ownerMap[normalizeEmail(h.ownerEmail)] || null : null;
+    return {
+      ...h,
+      ownerName: owner?.name || null,
+      ownerWhatsapp: owner?.whatsappNumber || null,
+      activeAlerts: alertsByHouse[h.houseId] || [],
+    };
+  });
 }
 
 // =================================================================
@@ -628,150 +669,146 @@ export async function getProviderDashboardData(providerEmail) {
  * This is our "spam protection" gatekeeper.
  */
 export async function checkActiveAlert(cameraId) {
-  console.log(`[NEXT_BACKEND] [Alert Spam Check] Checking for active alerts for camera: ${cameraId}`);
   const q = db.collection("alerts")
     .where("cameraId", "==", cameraId)
-    .where("status", "in", [
-      "PENDING",
-      "CONFIRMED_BY_GEMINI",
-      "SENDING_NOTIFICATIONS",
-      "NOTIFIED_COOLDOWN",
-      "DISPATCHED"
-    ]);
+    .where("status", "in", ACTIVE_ALERT_STATUSES);
 
   const snap = await q.get();
-  if (snap.empty) {
-    console.log(`[NEXT_BACKEND] [Alert Spam Check] ✅ OK. No active alert found.`);
-    return null; // No active alert, OK to proceed.
-  }
+  if (snap.empty) return null;
 
   const alertDoc = snap.docs[0];
   const alertId = alertDoc.id;
   const alertData = alertDoc.data();
 
-  // Check if alert is stale (stuck for too long without updates)
   const now = Date.now();
   const createdAt = alertData.createdAt?.toDate ? alertData.createdAt.toDate().getTime() : new Date(alertData.createdAt).getTime();
   const updatedAt = alertData.updatedAt?.toDate ? alertData.updatedAt.toDate().getTime() : (alertData.updatedAt ? new Date(alertData.updatedAt).getTime() : createdAt);
   const ageSeconds = (now - createdAt) / 1000;
   const lastUpdateSeconds = (now - updatedAt) / 1000;
 
-  // If alert is PENDING and older than 2 minutes, or last updated more than 90 seconds ago, it's stale
-  // More aggressive cleanup to prevent blocking
   const isStalePending = alertData.status === "PENDING" && (ageSeconds > 120 || lastUpdateSeconds > 90);
-  const isStaleConfirmed = alertData.status === "CONFIRMED_BY_GEMINI" && lastUpdateSeconds > 180; // 3 minutes without email sending
+  const isStaleConfirmed = (alertData.status === "CONFIRMED_BY_AI" || alertData.status === "CONFIRMED_BY_GEMINI") && lastUpdateSeconds > 180;
 
   if (isStalePending || isStaleConfirmed) {
-    console.warn(`[NEXT_BACKEND] [Alert Spam Check] ⚠️ Alert ${alertId} is STALE (status: ${alertData.status}, age: ${ageSeconds.toFixed(0)}s, lastUpdate: ${lastUpdateSeconds.toFixed(0)}s). Auto-cleaning...`);
-
-    // Auto-clean stale alerts: delete them immediately to unblock new detections
     try {
-      // Delete immediately to unblock - stale alerts should be removed
       await deleteAlert(alertId);
-      console.log(`[NEXT_BACKEND] [Alert Spam Check] ✅ Deleted stale ${alertData.status} alert ${alertId} (age: ${ageSeconds.toFixed(0)}s)`);
-      // Return null to allow new alert to proceed immediately
       return null;
-    } catch (cleanupErr) {
-      console.error(`[NEXT_BACKEND] [Alert Spam Check] ❌ Failed to clean stale alert ${alertId}:`, cleanupErr);
-      // Even if cleanup fails, try to proceed (better than being stuck forever)
+    } catch {
       return null;
     }
   }
 
-  // Check NOTIFIED_COOLDOWN expiry
   if (alertData.status === "NOTIFIED_COOLDOWN" && alertData.cooldownExpiresAt) {
     const cooldownExpiry = alertData.cooldownExpiresAt.toDate ? alertData.cooldownExpiresAt.toDate().getTime() : new Date(alertData.cooldownExpiresAt).getTime();
-    const remainingSeconds = Math.max(0, (cooldownExpiry - now) / 1000);
-    const remainingMinutes = Math.floor(remainingSeconds / 60);
-    const remainingSecsDisplay = Math.floor(remainingSeconds % 60);
-
     if (now > cooldownExpiry) {
-      console.log(`[NEXT_BACKEND] [Alert Spam Check] ⏰ Cooldown expired for alert ${alertId}. Allowing new alerts.`);
-      // Delete the expired cooldown alert
       try {
         await db.collection("alerts").doc(alertId).delete();
-        console.log(`[NEXT_BACKEND] [Alert Spam Check] ✅ Deleted expired cooldown alert ${alertId}`);
-        return null; // OK to proceed
+        return null;
       } catch (deleteErr) {
-        console.error(`[NEXT_BACKEND] [Alert Spam Check] ❌ Failed to delete expired alert:`, deleteErr);
+        console.error(`[ALERT] Failed to delete expired cooldown alert ${alertId}:`, deleteErr.message);
       }
     } else {
-      // Cooldown still active - BLOCK new alerts
-      console.warn(`[NEXT_BACKEND] [Alert Spam Check] 🚫 BLOCKED: Camera ${cameraId} is in 15-min cooldown. Time remaining: ${remainingMinutes}m ${remainingSecsDisplay}s`);
-      console.warn(`[NEXT_BACKEND] [Alert Spam Check] 🚫 Alert ${alertId} will expire at: ${new Date(cooldownExpiry).toLocaleTimeString()}`);
-      return alertData; // Return existing alert to block new one
+      return alertData;
     }
   }
 
-  console.warn(`[NEXT_BACKEND] [Alert Spam Check] ❌ REJECTED. Alert ${alertId} is already active (status: ${alertData.status}).`);
   return alertData;
 }
 
 /**
- * [ALERT_PIPELINE] STEP 2 (NEW): Create the "PENDING" alert.
- * This is the "fast" function called by the frontend.
- * It creates the alert and starts the Gemini check in the background.
+ * Create an active alert from AgniShakti Vision Cascade or a Mock Drill.
+ * Cloud Gemini verification is decoupled and disabled unless ENABLE_GEMINI=true.
  */
 export async function createPendingAlert(payload) {
-  const { cameraId, className, confidence, bbox, timestamp, imageId, imageBase64 } = payload;
+  const {
+    cameraId,
+    houseId: explicitHouseId,
+    className = "fire",
+    confidence = 0,
+    bbox = null,
+    timestamp = null,
+    imageId,
+    isMockDrill = false,
+    verifierBgProb = null,
+  } = payload;
 
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 1. createPendingAlert called for: ${cameraId}`);
+  let houseId = explicitHouseId || null;
+  if (!houseId && cameraId) {
+    const camDoc = await db.collection("cameras").doc(cameraId).get();
+    if (!camDoc.exists) throw new Error("Camera not found");
+    houseId = camDoc.data().houseId;
+  }
+  if (!houseId) throw new Error("Property (houseId) is required");
 
-  // 1. Get Camera and House info
-  const camDoc = await db.collection("cameras").doc(cameraId).get();
-  if (!camDoc.exists) throw new Error("Camera not found");
-  const houseId = camDoc.data().houseId;
-
-  // 2. Build REAL snapshot URL as fallback
-  let snapshotUrl;
-  if (!imageId) {
+  let snapshotUrl = null;
+  if (imageId) {
+    if (imageId.startsWith("http") || imageId.startsWith("/")) {
+      snapshotUrl = imageId;
+    } else {
+      const pythonServiceUrl = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
+      snapshotUrl = `${pythonServiceUrl}/snapshots/${imageId}`;
+    }
+  } else if (isMockDrill) {
+    snapshotUrl = "/uploads/snapshots-vnmfX8sBD2usMJAywQsP-1xzVjJQSWKrb08A2PJ4G.jpg";
+  } else {
     throw new Error("imageId is required");
   }
-  if (imageId.startsWith('http')) {
-    // It's already a full URL, use it as-is
-    snapshotUrl = imageId;
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 1a. Received a full URL for imageId.`);
-  } else {
-    // It's just a filename, build the URL
-    const pythonServiceUrl = process.env.PYTHON_SERVICE_URL || "http://127.0.0.1:8000";
-    snapshotUrl = `${pythonServiceUrl}/snapshots/${imageId}`;
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 1a. Built URL from imageId: ${snapshotUrl}`);
-  }
 
-  // 3. Log base64 status
-  if (imageBase64) {
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 1b. Received imageBase64 (${imageBase64.length} chars). Storing in Firebase.`);
-  } else {
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 1b. No imageBase64 received. Using URL fallback only.`);
-  }
+  const useGeminiCloud = (process.env.ENABLE_GEMINI || "false").toLowerCase() === "true" && !isMockDrill;
+  const initialStatus = useGeminiCloud ? "PENDING" : "CONFIRMED_BY_AI";
+  const modelLabel = isMockDrill
+    ? "Mock Drill Simulation"
+    : "AgniShakti Vision (YOLO26-s 960px + EfficientNetV2-B0)";
 
-  // 4. Create PENDING alert
   const alertRef = db.collection("alerts").doc();
+  const nowDate = new Date();
   const alertPayload = {
     alertId: alertRef.id,
-    cameraId,
+    cameraId: cameraId || `drill_${houseId}`,
     houseId,
-    status: "PENDING", // User 30s-timer is now active
-    detectionImage: snapshotUrl, // URL fallback for backwards compatibility
-    detectionImageBase64: imageBase64 || null, // Base64 image stored directly in Firebase
-    className, confidence, bbox,
-    createdAt: timestamp ? new Date(timestamp) : new Date(),
+    status: initialStatus,
+    isMockDrill: Boolean(isMockDrill),
+    source: isMockDrill ? "MOCK_DRILL" : "CAMERA_DETECTION",
+    detectionImage: snapshotUrl,
+    imageId: imageId || null,
+    className,
+    confidence,
+    bbox,
+    createdAt: timestamp ? new Date(timestamp) : nowDate,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    aiCheck: useGeminiCloud
+      ? null
+      : {
+          isFire: true,
+          score: confidence || 0.95,
+          model: modelLabel,
+          verifierBgProb,
+          reason: isMockDrill
+            ? "Owner-initiated Mock Drill escalation"
+            : "Confirmed by local YOLO26-s + EfficientNetV2-B0 cascade",
+          sensitive: false,
+        },
     geminiCheck: null,
+    statusHistory: [
+      {
+        status: initialStatus,
+        notes: isMockDrill ? "Mock Drill started" : "Detected by local vision pipeline",
+        updatedBy: isMockDrill ? "owner_drill" : "vision_cascade",
+        timestamp: nowDate.toISOString(),
+      },
+    ],
   };
+
   await alertRef.set(alertPayload);
+  console.log(`[ALERT] Created ${alertPayload.source} alert ${alertRef.id} (${initialStatus})`);
 
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 2. PENDING alert ${alertRef.id} created.`);
+  if (useGeminiCloud) {
+    runGeminiVerification(alertRef.id, snapshotUrl).catch((err) => {
+      console.error(`[ALERT] Gemini verification error for ${alertRef.id}:`, err.message);
+    });
+  }
 
-  // 5. Start Gemini check (Fire-and-forget, no await)
-  // This runs in the background
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 3. Starting Gemini check (fire-and-forget) for alert ${alertRef.id}...`);
-  runGeminiVerification(alertRef.id, snapshotUrl).catch(err => {
-    // Catch any unhandled errors in the background task
-    console.error(`[NEXT_BACKEND] [Alert Pipeline] 3x. Unhandled error in runGeminiVerification for ${alertRef.id}:`, err);
-  });
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 3. Gemini check started (no-await). Function call completed.`);
-
-  return { alertId: alertRef.id };
+  return { alertId: alertRef.id, status: initialStatus, isMockDrill: Boolean(isMockDrill) };
 }
 
 /**
@@ -931,157 +968,203 @@ async function runGeminiVerification(alertId, snapshotUrl) {
  * This is called by the new /cancel API route.
  */
 export async function cancelAlertByUser(alertId, userEmail) {
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 5a. User attempting to CANCEL alert: ${alertId}`);
   const alertRef = db.collection("alerts").doc(alertId);
   const doc = await alertRef.get();
   if (!doc.exists) throw new Error("Alert not found");
 
   const status = doc.data().status;
-  // Allow cancellation if it's PENDING or if Gemini just rejected it (the race condition)
-  if (status === "PENDING" || status === "REJECTED_BY_GEMINI" || status === "CONFIRMED_BY_GEMINI") {
+  if (["PENDING", "REJECTED_BY_GEMINI", "CONFIRMED_BY_GEMINI", "CONFIRMED_BY_AI"].includes(status)) {
     await alertRef.set({
       status: "CANCELLED_BY_USER",
       canceledBy: userEmail || "unknown_user",
-      canceledAt: admin.firestore.FieldValue.serverTimestamp()
+      canceledAt: admin.firestore.FieldValue.serverTimestamp(),
     }, { merge: true });
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 5b. ✅ Success. Alert ${alertId} set to CANCELLED_BY_USER.`);
     return { success: true };
-  } else {
-    console.warn(`[NEXT_BACKEND] [Alert Pipeline] 5c. ❌ FAILED to cancel alert ${alertId}. Status is already ${status}.`);
-    return { success: false, message: "Alert is already finalized." };
   }
+  return { success: false, message: "Alert is already finalized." };
 }
 
+/**
+ * Provider Incident Response Status Lifecycle updater.
+ */
+export async function updateAlertResponseStatus({ alertId, status, notes = "", updatedBy = "provider" }) {
+  const ALLOWED = ["DISPATCHED", "EN_ROUTE", "ON_SCENE", "RESOLVED", "FALSE_ALARM"];
+  if (!alertId || !ALLOWED.includes(status)) {
+    throw new Error(`Invalid incident status: ${status}`);
+  }
+  const alertRef = db.collection("alerts").doc(alertId);
+  const doc = await alertRef.get();
+  if (!doc.exists) throw new Error("Alert not found");
+
+  const prev = doc.data();
+  const entry = {
+    status,
+    notes: String(notes || ""),
+    updatedBy: String(updatedBy || "provider"),
+    timestamp: new Date().toISOString(),
+  };
+  const history = Array.isArray(prev.statusHistory) ? [...prev.statusHistory, entry] : [entry];
+
+  await alertRef.set({
+    status,
+    responseNotes: entry.notes || prev.responseNotes || "",
+    responseUpdatedBy: entry.updatedBy,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    statusHistory: history,
+  }, { merge: true });
+
+  return { success: true, alertId, status, statusHistory: history };
+}
 
 /**
- * [ALERT_PIPELINE] STEP 5 (NEW): The "Email Gatekeeper"
- * Called by frontend after 30s timer expires.
+ * Dispatch confirmed alert (local vision cascade or mock drill) to Owner + Nearest Responder / Station + WhatsApp.
  */
 export async function confirmAndSendAlerts(alertId) {
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 6. "Gatekeeper" (confirmAndSend) received for alert: ${alertId}`);
-
   const alertRef = db.collection("alerts").doc(alertId);
   const alertDoc = await alertRef.get();
-  if (!alertDoc.exists) {
-    console.error(`[NEXT_BACKEND] [Alert Pipeline] ❌ FAILED: Alert ${alertId} not found.`);
-    throw new Error("Alert not found.");
-  }
+  if (!alertDoc.exists) throw new Error("Alert not found.");
 
   const alert = alertDoc.data();
-  const { status, cameraId, houseId, className, detectionImage, geminiCheck } = alert;
+  const { status, houseId, className, detectionImage, geminiCheck, aiCheck, isMockDrill } = alert;
 
-  // This is the "Gatekeeper" logic
   if (status === "CANCELLED_BY_USER") {
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 7a. Alert ${alertId} was CANCELLED BY USER. Deleting.`);
     await deleteAlert(alertId);
     return { ok: true, message: "Alert was cancelled by user." };
   }
-
   if (status === "REJECTED_BY_GEMINI") {
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 7b. Alert ${alertId} was REJECTED BY GEMINI. Deleting.`);
     await deleteAlert(alertId);
-    return { ok: true, message: "Alert was rejected by Gemini." };
+    return { ok: true, message: "Alert was rejected." };
   }
-
-  if (status === "NOTIFIED_COOLDOWN" || status === "SENDING_NOTIFICATIONS") {
-    console.warn(`[NEXT_BACKEND] [Alert Pipeline] 7c. Alert ${alertId} is already processing/sent. Doing nothing.`);
+  if (["NOTIFIED_COOLDOWN", "SENDING_NOTIFICATIONS", "DISPATCHED", "EN_ROUTE", "ON_SCENE"].includes(status)) {
     return { ok: true, message: "Alert already processed." };
   }
-
-  if (status !== "CONFIRMED_BY_GEMINI") {
-    // This can happen if the timer expires *before* Gemini finishes (e.g., Gemini is slow)
-    console.warn(`[NEXT_BACKEND] [Alert Pipeline] 7d. ⏳ Alert ${alertId} is NOT YET confirmed by Gemini. Status: ${status}. Will retry.`);
+  if (status !== "CONFIRMED_BY_AI" && status !== "CONFIRMED_BY_GEMINI") {
     return { ok: false, message: `Alert not confirmed. Status: ${status}` };
   }
 
-  // --- IF WE REACH HERE, IT'S A "GO" ---
-  console.log(`[NEXT_BACKEND] [Alert Pipeline] 8. ✅ GO SIGNAL! Alert ${alertId} is CONFIRMED_BY_GEMINI. Sending emails...`);
   await alertRef.set({ status: "SENDING_NOTIFICATIONS" }, { merge: true });
 
   try {
-    // Now we run the "slow" email logic.
     const houseDoc = await db.collection("houses").doc(houseId).get();
-    const house = houseDoc.data();
+    const house = houseDoc.data() || {};
     const ownerEmail = house.ownerEmail;
-    const ownerDoc = await db.collection("users").doc(ownerEmail).get();
-    const owner = ownerDoc.exists ? ownerDoc.data() : { email: ownerEmail };
+    const ownerDoc = ownerEmail ? await db.collection("users").doc(ownerEmail).get() : null;
+    const owner = ownerDoc && ownerDoc.exists ? ownerDoc.data() : { email: ownerEmail };
 
-    // REAL-TIME DISPATCH: Find nearest ACTIVE responder based on live location
     let station = null;
-    let dispatchMethod = 'none';
+    let dispatchMethod = "none";
 
     try {
-      const { dispatchAlertToNearestResponder } = require('./alertDispatch');
+      const { dispatchAlertToNearestResponder } = require("./alertDispatch");
       const dispatchResult = await dispatchAlertToNearestResponder(
         alertId,
         house.coords,
-        { className, detectionImage, geminiCheck },
+        { className, detectionImage, aiCheck: aiCheck || geminiCheck, isMockDrill: Boolean(isMockDrill) },
         db
       );
-
       if (dispatchResult.success) {
         station = {
           email: dispatchResult.dispatchedTo.responderEmail,
-          name: dispatchResult.dispatchedTo.responderEmail.split('@')[0],
-          coords: dispatchResult.dispatchedTo.currentLocation
+          name: dispatchResult.dispatchedTo.responderEmail.split("@")[0],
+          coords: dispatchResult.dispatchedTo.currentLocation,
         };
-        dispatchMethod = 'real_time_active_responder';
-        console.log(`[NEXT_BACKEND] [Alert Pipeline] 8a. ✅ Dispatched to ACTIVE responder: ${station.email} (${dispatchResult.distance.toFixed(2)} km away)`);
+        dispatchMethod = "real_time_active_responder";
       }
-    } catch (dispatchError) {
-      console.warn(`[NEXT_BACKEND] [Alert Pipeline] 8a. ⚠️ Real-time dispatch failed: ${dispatchError.message}`);
-      console.log(`[NEXT_BACKEND] [Alert Pipeline] 8a. Falling back to nearest fire station...`);
+    } catch {
+      // Fallback handled below
     }
 
-    // Fallback: Use the existing findNearestFireStation function if real-time dispatch failed
-    if (!station) {
+    if (!station && house.coords) {
       station = await findNearestFireStation(house.coords);
-      dispatchMethod = 'fallback_nearest_station';
-      console.log(`[NEXT_BACKEND] [Alert Pipeline] 8a. Using fallback station: ${station?.name || 'None'}`);
+      dispatchMethod = "fallback_nearest_station";
     }
 
     const gpsLink = house.coords ? `http://maps.google.com/?q=${house.coords.lat},${house.coords.lng}` : null;
-    const attachImage = !geminiCheck.sensitive;
-    const snapshotUrl = detectionImage; // Use the real URL from the alert doc
+    const attachImage = !(geminiCheck && geminiCheck.sensitive);
+    const snapshotUrl = detectionImage;
+    const drillTag = isMockDrill ? "[MOCK DRILL] " : "";
+    const reasonText = isMockDrill
+      ? "Simulated Mock Drill escalation triggered by property owner."
+      : (aiCheck?.reason || geminiCheck?.reason || "Confirmed by AgniShakti Vision Cascade (YOLO26-s + EfficientNetV2-B0).");
 
-    // Send Owner Email
-    const subjectOwner = `URGENT: Fire detected at ${house.address}`;
-    const htmlOwner = `<p>Dear ${owner.name || "Owner"},</p><p>We detected ${className} at your property (${house.address}). Gemini AI has confirmed this is a real fire.</p><p><a href="${gpsLink}" target="_blank">Open location in Google Maps</a></p>`;
-    await sendAlertEmail({
-      toEmail: owner.email || ownerEmail,
-      subject: subjectOwner,
-      htmlBody: htmlOwner,
-      imageUrl: attachImage ? snapshotUrl : null,
-    });
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 8b. Sent email to Owner: ${owner.email}`);
-
-    // Send Fire Station Email (to active responder or fallback station)
-    if (station && station.email) {
-      const subjectStation = `ALERT: Fire at ${house.address}`;
-      const htmlStation = `<p>Fire alert at ${house.address}</p><p>House owner: ${owner.email}</p><p>Gemini AI has confirmed this is a real fire.</p><p>Dispatch method: ${dispatchMethod}</p><p><a href="${gpsLink}" target="_blank">Navigate</a></p>`;
-      await sendAlertEmail({
-        toEmail: station.email,
-        subject: subjectStation,
-        htmlBody: htmlStation,
-        imageUrl: attachImage ? snapshotUrl : null,
-      });
-      console.log(`[NEXT_BACKEND] [Alert Pipeline] 8c. Sent email to ${dispatchMethod === 'real_time_active_responder' ? 'Active Responder' : 'Station'}: ${station.email}`);
+    if (ownerEmail) {
+      try {
+        await sendAlertEmail({
+          toEmail: owner.email || ownerEmail,
+          subject: `${drillTag}URGENT: ${(className || "Fire").toUpperCase()} detected at ${house.address || "Property"}`,
+          htmlBody: `<p>Dear ${owner.name || "Owner"},</p><p>${drillTag}Detected <strong>${className}</strong> at ${house.address || "your property"}.</p><p>${reasonText}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Open location in Google Maps</a></p>` : ""}`,
+          imageUrl: attachImage ? snapshotUrl : null,
+        });
+      } catch (e) {
+        console.warn(`[ALERT] Owner email error (${alertId}):`, e.message);
+      }
     }
 
-    // 9. Set to "Cooldown" - 15 minutes to prevent repeated alerts
+    if (station && station.email) {
+      try {
+        await sendAlertEmail({
+          toEmail: station.email,
+          subject: `${drillTag}DISPATCH: ${(className || "Fire").toUpperCase()} at ${house.address || "Property"}`,
+          htmlBody: `<p>${drillTag}Incident at ${house.address || "Property"}</p><p>Owner: ${owner.email || "N/A"}</p><p>${reasonText}</p><p>Dispatch method: ${dispatchMethod}</p>${gpsLink ? `<p><a href="${gpsLink}" target="_blank">Navigate</a></p>` : ""}`,
+          imageUrl: attachImage ? snapshotUrl : null,
+        });
+      } catch (e) {
+        console.warn(`[ALERT] Station email error (${alertId}):`, e.message);
+      }
+    }
+
+    let firebaseImageUrl = null;
+    try {
+      const imageId = alert.imageId || (detectionImage && detectionImage.includes("/snapshots/") ? detectionImage.split("/snapshots/").pop() : null);
+      if (imageId) {
+        firebaseImageUrl = await uploadSnapshotToFirebaseStorage(imageId, alertId);
+      }
+    } catch {
+      // Non-fatal fallback to snapshotUrl
+    }
+
+    const waMessage = buildAlertMessage({
+      className,
+      confidence: alert.confidence,
+      alertId,
+      isUpdate: false,
+      isMockDrill: Boolean(isMockDrill),
+    });
+
+    try {
+      const waRecipients = [];
+      if (owner.whatsappNumber) waRecipients.push(owner.whatsappNumber);
+      if (waRecipients.length === 0) {
+        const envNumbers = (process.env.WHATSAPP_ALERT_NUMBERS || "").split(",").map((n) => n.trim()).filter(Boolean);
+        waRecipients.push(...envNumbers);
+      }
+      if (waRecipients.length > 0) {
+        const { sendWhatsAppAlert } = await import("@/lib/whatsapp");
+        await Promise.allSettled(
+          waRecipients.map((to) => sendWhatsAppAlert({ to, message: waMessage, mediaUrl: firebaseImageUrl || undefined }))
+        );
+      }
+    } catch {
+      // Non-fatal WhatsApp fallback
+    }
+
+    const finalStatus = station ? "DISPATCHED" : "NOTIFIED_COOLDOWN";
     await alertRef.set({
-      status: "NOTIFIED_COOLDOWN",
-      cooldownExpiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + 10 * 60 * 1000), // 10 mins (was 15)
+      status: finalStatus,
+      cooldownExpiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + 10 * 60 * 1000),
       sentEmails: { ownerSent: true, stationSent: !!(station && station.email) },
+      whatsappAlertSent: true,
+      firebaseImageUrl: firebaseImageUrl || null,
+      whatsappUpdateCount: 0,
+      lastWhatsappUpdate: new Date(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     }, { merge: true });
 
-    console.log(`[NEXT_BACKEND] [Alert Pipeline] 9. ✅ Emails sent. Alert ${alertId} set to NOTIFIED_COOLDOWN.`);
-    return { ok: true, alertId, status: "NOTIFIED_COOLDOWN" };
-
-  } catch (emailErr) {
-    console.error(`[NEXT_BACKEND] [Alert Pipeline] 10. ❌ CRITICAL: Email sending failed for ${alertId}.`, emailErr);
-    await alertRef.set({ status: "CONFIRMED_BY_GEMINI", error: "Failed to send emails" }, { merge: true }); // Reset
-    return { ok: false, message: "Email sending failed." };
+    return { ok: true, alertId, status: finalStatus };
+  } catch (err) {
+    console.error(`[ALERT] Notification pipeline error for ${alertId}:`, err.message);
+    await alertRef.set({ status: "CONFIRMED_BY_AI", error: "Notification failed" }, { merge: true });
+    return { ok: false, message: "Notification dispatch failed." };
   }
 }
 
@@ -1111,7 +1194,7 @@ export async function updateActiveAlertImages() {
     console.log(`[NEXT_BACKEND] [Image Update] Starting periodic image update for active alerts...`);
 
     // Get all active alerts
-    const activeStatuses = ["CONFIRMED_BY_GEMINI", "SENDING_NOTIFICATIONS", "NOTIFIED_COOLDOWN", "DISPATCHED"];
+    const activeStatuses = ["CONFIRMED_BY_AI", "CONFIRMED_BY_GEMINI", "SENDING_NOTIFICATIONS", "NOTIFIED_COOLDOWN", "DISPATCHED", "EN_ROUTE", "ON_SCENE"];
     const activeAlertsSnapshot = await db.collection("alerts")
       .where("status", "in", activeStatuses)
       .get();
@@ -1317,33 +1400,23 @@ Workflow:
 
 Your task:
 - Carefully analyze the image.
-- Identify whether there is a DANGEROUS or UNCONTROLLED fire that requires emergency response.
-- Distinguish between actual fire emergencies and safe/controlled fire sources.
-
-IMPORTANT - IGNORE these common household items (they are NOT emergencies):
-- Lighters being used normally (even if lit)
-- Candles burning normally
-- Cooking stoves, gas burners, or stovetop flames
-- Matches being struck
-- Fireplaces with contained fires
-- BBQ grills or outdoor cooking
-- Birthday cake candles
-- Incense or diya lamps
-
-TRIGGER ALERT for these REAL fire emergencies:
-- Paper, books, or documents on fire
-- Furniture or curtains burning
-- Electrical fires or sparks with flames
-- Uncontrolled spreading flames
-- Smoke with visible fire damage
-- Any fire that appears to be spreading or out of control
-- Fires in unexpected locations (not a stove/fireplace/candle holder)
+- Identify whether real fire or flames are present.
+- DISTINGUISH between DANGEROUS UNCONTROLLED FIRES and HARMLESS HOUSEHOLD FIRES.
+- **IGNORE** common controlled sources such as:
+  - Lighters (cigarette lighters, kitchen lighters)
+  - Candles (unless causing a secondary fire)
+  - Gas stoves / Cooking flames (unless clearly out of control)
+  - Incense sticks / Diyas
+- **TRIGGER ALERT** for:
+  - Burning paper, books, cloth, furniture, or trash.
+  - Large structural fires.
+  - Smoke billows indicating a fire source.
+  - Any fire that looks uncontrolled or hazardous.
 
 Based on your analysis:
-- ONLY confirm fire if it's an actual emergency requiring response
-- Reject detection for normal household fire sources (lighters, candles, stoves)
-- Estimate confidence level
-- Recommend whether an emergency alert should be triggered
+- Confirm or reject the fire detection.
+- Estimate confidence level.
+- Recommend whether an emergency alert should be triggered.
 
 Respond ONLY in valid JSON format:
 
@@ -1520,93 +1593,48 @@ export async function getActiveAlertsForOwner(ownerEmail) {
   const results = [];
   for (let i = 0; i < houseIds.length; i += chunkSize) {
     const chunk = houseIds.slice(i, i + chunkSize);
-    const snap = await db.collection("alerts").where("houseId", "in", chunk).where("status", "in", ["PENDING", "CONFIRMED_BY_GEMINI", "SENDING_NOTIFICATIONS", "NOTIFIED_COOLDOWN"]).get();
-    snap.forEach((d) => results.push(d.data()));
+    const snap = await db.collection("alerts").where("houseId", "in", chunk).get();
+    snap.forEach((d) => {
+      const ad = d.data();
+      if (ACTIVE_ALERT_STATUSES.includes(ad.status)) results.push(ad);
+    });
   }
   return results;
 }
 
 /**
- * getAlertsByOwnerEmail
- * Optimized to only fetch active alerts and recently resolved ones (last 2 minutes)
- * to prevent Firestore quota exhaustion
+ * Fetch active + recent alerts for an owner with single-field query (zero composite index lag).
  */
 export async function getAlertsByOwnerEmail(ownerEmail) {
   const safeEmail = normalizeEmail(ownerEmail);
-
-  // First get all houses for this owner
   const housesSnapshot = await db.collection("houses").where("ownerEmail", "==", safeEmail).get();
-  const houseIds = housesSnapshot.docs.map(doc => doc.id);
-
+  const houseIds = housesSnapshot.docs.map((doc) => doc.id);
   if (houseIds.length === 0) return [];
 
   const alerts = [];
-  const chunkSize = 10;
+  const tenMinutesAgoMs = Date.now() - 10 * 60 * 1000;
+  const recentStatuses = new Set(["REJECTED_BY_GEMINI", "CANCELLED_BY_USER", "RESOLVED", "FALSE_ALARM"]);
 
-  // Get active alerts and recently created rejected/cancelled alerts
-  // This reduces the number of Firestore queries significantly
-  for (let i = 0; i < houseIds.length; i += chunkSize) {
-    const chunk = houseIds.slice(i, i + chunkSize);
+  for (let i = 0; i < houseIds.length; i += 10) {
+    const chunk = houseIds.slice(i, i + 10);
     try {
-      // Fetch active alerts
-      const activeSnap = await db.collection("alerts")
-        .where("houseId", "in", chunk)
-        .where("status", "in", ["PENDING", "CONFIRMED_BY_GEMINI", "SENDING_NOTIFICATIONS", "NOTIFIED_COOLDOWN"])
-        .get();
-      activeSnap.forEach(doc => {
-        alerts.push({ id: doc.id, ...doc.data() });
-      });
-
-      // Get recently created rejected/cancelled alerts (created in last 10 minutes)
-      // This includes alerts that were just rejected by Gemini or cancelled by user
-      // We use a longer window (10 min) to catch alerts that might have been created earlier
-      // but just got their status updated
-      try {
-        const tenMinutesAgo = admin.firestore.Timestamp.fromMillis(Date.now() - 10 * 60 * 1000);
-        const recentSnap = await db.collection("alerts")
-          .where("houseId", "in", chunk)
-          .where("status", "in", ["REJECTED_BY_GEMINI", "CANCELLED_BY_USER"])
-          .where("createdAt", ">=", tenMinutesAgo)
-          .get();
-
-        recentSnap.forEach(doc => {
-          const alertData = doc.data();
-          // Only include if not already in alerts array
-          if (!alerts.find(a => a.id === doc.id)) {
-            alerts.push({ id: doc.id, ...alertData });
+      const snap = await db.collection("alerts").where("houseId", "in", chunk).get();
+      snap.forEach((doc) => {
+        const ad = doc.data();
+        if (ACTIVE_ALERT_STATUSES.includes(ad.status)) {
+          alerts.push({ id: doc.id, ...ad });
+        } else if (recentStatuses.has(ad.status)) {
+          const ts = ad.createdAt?.toDate ? ad.createdAt.toDate().getTime() : new Date(ad.createdAt || 0).getTime();
+          if (ts >= tenMinutesAgoMs) {
+            alerts.push({ id: doc.id, ...ad });
           }
-        });
-      } catch (recentErr) {
-        // If the recent query fails (e.g., index not created), fall back to fetching all rejected/cancelled
-        // This is a safety net - in production you should create the required Firestore index
-        if (recentErr.code === 9 || recentErr.message.includes("index")) {
-          console.warn("[NEXT_BACKEND] Index required for recent alerts query. Fetching all rejected/cancelled alerts for this chunk as fallback.");
-          const allRejectedSnap = await db.collection("alerts")
-            .where("houseId", "in", chunk)
-            .where("status", "in", ["REJECTED_BY_GEMINI", "CANCELLED_BY_USER"])
-            .get();
-
-          allRejectedSnap.forEach(doc => {
-            const alertData = doc.data();
-            if (!alerts.find(a => a.id === doc.id)) {
-              alerts.push({ id: doc.id, ...alertData });
-            }
-          });
-        } else {
-          throw recentErr; // Re-throw if it's not an index error
         }
-      }
+      });
     } catch (err) {
-      console.error("[NEXT_BACKEND] Error fetching alerts for chunk:", err.message);
-      // Continue with other chunks even if one fails
-      // If quota exceeded, at least return what we have
-      if (err.code === 8 || err.message.includes("Quota exceeded")) {
-        console.warn("[NEXT_BACKEND] Quota exceeded, returning partial results");
-        break; // Stop querying more chunks
-      }
+      console.warn("[ALERT] Failed querying chunk:", err.message);
+      if (err.code === 8 || String(err.message).includes("Quota exceeded")) break;
     }
   }
-
   return alerts;
 }
 
@@ -1770,4 +1798,209 @@ export async function resetCooldownForUser(ownerEmail) {
 
   console.log(`[BACKEND] [Demo Reset] ✅ Cleared ${deletedCount} alerts for ${safeEmail}`);
   return { success: true, deletedCount };
+}
+
+/** --------------------------
+ * Admin Console & Provisioning
+ * -------------------------- */
+
+export async function listAllAccountsAndStations() {
+  const [usersSnap, stationsSnap, housesSnap, alertsSnap] = await Promise.all([
+    db.collection("users").get(),
+    db.collection("fireStations").get(),
+    db.collection("houses").get(),
+    db.collection("alerts").get(),
+  ]);
+
+  const housesByOwner = {};
+  const alertsByStation = {};
+  const houseStationMap = {};
+
+  housesSnap.forEach((doc) => {
+    const h = doc.data();
+    const owner = (h.ownerEmail || "").toLowerCase();
+    if (owner) housesByOwner[owner] = (housesByOwner[owner] || 0) + 1;
+    if (h.nearestFireStationId) {
+      houseStationMap[doc.id] = h.nearestFireStationId;
+    }
+  });
+
+  alertsSnap.forEach((doc) => {
+    const a = doc.data();
+    const stId = a.nearestFireStationId || houseStationMap[a.houseId];
+    if (stId) alertsByStation[stId] = (alertsByStation[stId] || 0) + 1;
+  });
+
+  const stationsByEmail = {};
+  const stations = stationsSnap.docs.map((doc) => {
+    const st = { ...doc.data(), stationId: doc.id };
+    const em = (st.email || st.providerEmail || "").toLowerCase();
+    if (em) stationsByEmail[em] = st;
+    return st;
+  });
+
+  const owners = [];
+  const admins = [];
+  const providersByEmail = {};
+
+  usersSnap.forEach((doc) => {
+    const raw = doc.data();
+    const canonical = normalizeRole(raw.role);
+    const email = (raw.email || doc.id).toLowerCase();
+    const item = {
+      email,
+      name: raw.name || "",
+      role: canonical,
+      whatsappNumber: raw.whatsappNumber || "",
+      propertyCount: housesByOwner[email] || 0,
+      assignedStations: raw.assignedStations || [],
+      createdAt: raw.createdAt?._seconds ? raw.createdAt._seconds * 1000 : null,
+    };
+
+    if (canonical === "admin") {
+      admins.push(item);
+    } else if (canonical === "provider") {
+      providersByEmail[email] = item;
+    } else {
+      owners.push(item);
+    }
+  });
+
+  const mergedProviders = stations.map((st) => {
+    const em = (st.email || st.providerEmail || "").toLowerCase();
+    const usr = providersByEmail[em] || {};
+    return {
+      stationId: st.stationId,
+      stationName: st.name || "Unnamed Station",
+      address: st.address || "",
+      phone: st.phone || "",
+      email: em,
+      officerName: usr.name || "",
+      coords: st.coords || null,
+      alertCount: alertsByStation[st.stationId] || 0,
+      createdAt: st.createdAt?._seconds ? st.createdAt._seconds * 1000 : usr.createdAt || null,
+    };
+  });
+
+  // Include any provider user without a linked fireStations doc yet
+  Object.values(providersByEmail).forEach((usr) => {
+    if (!stationsByEmail[usr.email]) {
+      mergedProviders.push({
+        stationId: null,
+        stationName: "Unassigned Station Account",
+        address: "",
+        phone: "",
+        email: usr.email,
+        officerName: usr.name,
+        coords: null,
+        alertCount: 0,
+        createdAt: usr.createdAt,
+      });
+    }
+  });
+
+  owners.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  mergedProviders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  return {
+    owners,
+    providers: mergedProviders,
+    admins,
+    stats: {
+      totalOwners: owners.length,
+      totalProviders: mergedProviders.length,
+      totalStations: stations.length,
+      totalProperties: housesSnap.size,
+      totalAlerts: alertsSnap.size,
+    },
+  };
+}
+
+export async function createProviderWithCredentials({
+  email,
+  password,
+  officerName,
+  stationName,
+  stationAddress,
+  stationPhone,
+  coords,
+}) {
+  const safeEmail = normalizeEmail(email);
+  if (!password || password.length < 6) {
+    throw new Error("Initial provider password must be at least 6 characters");
+  }
+
+  const existingDoc = await db.collection("users").doc(safeEmail).get();
+  if (existingDoc.exists) {
+    const existingRole = normalizeRole(existingDoc.data()?.role);
+    if (existingRole === "admin" || existingRole === "owner") {
+      throw new Error(`Email ${safeEmail} is already registered as ${existingRole}`);
+    }
+  }
+
+  let authUser = null;
+  try {
+    authUser = await admin.auth().getUserByEmail(safeEmail);
+    await admin.auth().updateUser(authUser.uid, {
+      password,
+      displayName: officerName || stationName,
+      emailVerified: true,
+    });
+  } catch (err) {
+    if (err?.code === "auth/user-not-found") {
+      authUser = await admin.auth().createUser({
+        email: safeEmail,
+        password,
+        displayName: officerName || stationName,
+        emailVerified: true,
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  const result = await registerFireStation({
+    email: safeEmail,
+    name: officerName || stationName,
+    stationName,
+    stationAddress,
+    stationPhone,
+    coords,
+  });
+
+  return {
+    success: true,
+    uid: authUser?.uid || null,
+    email: safeEmail,
+    stationId: result.stationId,
+  };
+}
+
+export async function updateProviderPassword(email, newPassword) {
+  const safeEmail = normalizeEmail(email);
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error("Password must be at least 6 characters");
+  }
+  const userDoc = await db.collection("users").doc(safeEmail).get();
+  if (!userDoc.exists || normalizeRole(userDoc.data()?.role) !== "provider") {
+    throw new Error("Target account is not a fire station provider");
+  }
+  const authUser = await admin.auth().getUserByEmail(safeEmail);
+  await admin.auth().updateUser(authUser.uid, { password: newPassword });
+  return { success: true, email: safeEmail };
+}
+
+export async function deleteProviderStation({ email, stationId }) {
+  const safeEmail = normalizeEmail(email);
+  if (stationId) {
+    await db.collection("fireStations").doc(stationId).delete();
+  }
+  await db.collection("users").doc(safeEmail).delete();
+  try {
+    const authUser = await admin.auth().getUserByEmail(safeEmail);
+    await admin.auth().deleteUser(authUser.uid);
+  } catch {
+    // Ignore if already absent in Firebase Auth
+  }
+  return { success: true };
 }

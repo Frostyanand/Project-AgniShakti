@@ -59,3 +59,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Training workspace & large model artifacts
+fire-smoke_Training/

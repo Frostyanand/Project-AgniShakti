@@ -1,32 +1,32 @@
 import { NextResponse } from "next/server";
-import { registerUser } from "@/app/backend"; // our backend.js function
+import { getUserByEmail, registerUser } from "@/app/backend";
+import { normalizeRole } from "@/lib/roles";
 
-// POST /api/auth/register
 export async function POST(req) {
   try {
-    console.log('Auth register API route hit');
-    const { email, name, role } = await req.json();
-    console.log('Received data:', { email, name, role });
-
-    if (!email || !name || !role) {
-      console.log('Missing required fields:', { email: !!email, name: !!name, role: !!role });
-      return NextResponse.json(
-        { error: "Missing required fields" },
-        { status: 400 }
-      );
+    const { email, name } = await req.json();
+    if (!email || !name) {
+      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
-    console.log('Calling registerUser with:', { email, name, role });
-    const user = await registerUser({ email, name, role });
-    console.log('registerUser result:', user);
+    // Never allow overwriting an existing provider or admin via public signup
+    const existing = await getUserByEmail(email);
+    if (existing) {
+      const existingRole = normalizeRole(existing.role);
+      if (existingRole !== "owner") {
+        return NextResponse.json(
+          { error: `Email already belongs to a ${existingRole} account` },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({ success: true, user: existing });
+    }
 
+    // Public registration strictly creates property owners ('owner')
+    const user = await registerUser({ email, name, role: "owner" });
     return NextResponse.json({ success: true, user });
   } catch (err) {
-    console.error("Error registering user:", err);
-    console.error("Error stack:", err.stack);
-    return NextResponse.json(
-      { error: "Failed to register user" },
-      { status: 500 }
-    );
+    console.error("[API] /api/auth/register error:", err.message);
+    return NextResponse.json({ error: "Failed to register user" }, { status: 500 });
   }
 }

@@ -1,10 +1,16 @@
 opencv-python
 torch
+torchvision
 numpy
 requests
 fastapi
 uvicorn
-ultralytics
+ultralytics>=8.4.5
+timm>=1.0
+albumentations
+pyarrow
+pandas
+scikit-learn
 python-dotenv
 python-multipart
 dill

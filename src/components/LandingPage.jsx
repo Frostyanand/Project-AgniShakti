@@ -1,809 +1,559 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { useAuth } from '@/context/AuthContext';
-import { 
-  Shield, 
-  Eye, 
-  Zap, 
-  Bell, 
-  Camera, 
-  Users, 
-  X, 
-  MapPin, 
-  Phone, 
-  Building,
-  Lock,
-  Mail,
-  User,
-  Play,
-  Pause,
-  SkipForward,
-  Volume2,
-  VolumeX
-} from 'lucide-react';
-import axios from '../lib/apiClient';
-import { useRouter } from 'next/navigation';
-import SignIn from './SignIn';
+'use client';
 
-// Video playlist - you can modify these URLs
-const VIDEO_PLAYLIST = [
-  // "https://www.w3schools.com/html/mov_bbb.mp4", // Sample video 1
-  "https://sample-videos.com/zip/10/mp4/480/SampleVideo_1280x720_1mb.mp4", // Sample video 2
-  // "https://www.learningcontainer.com/wp-content/uploads/2020/05/sample-mp4-file.mp4", // Sample video 3
+import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import {
+  ArrowRight,
+  Building2,
+  Camera,
+  Check,
+  ChevronDown,
+  Clock,
+  Flame,
+  Home,
+  MapPin,
+  Radio,
+  ShieldCheck,
+  Utensils,
+  Video,
+  Wrench,
+} from 'lucide-react';
+import BrandMark from '@/components/BrandMark';
+import AmbientHeroWhispers from '@/components/AmbientHeroWhispers';
+import { useAuth } from '@/context/AuthContext';
+import { getDashboardPathForRole } from '@/lib/roles';
+
+const HERO_PILLARS = [
+  {
+    icon: Camera,
+    title: 'Works With Existing Cameras',
+    desc: 'Turn USB webcams or IP streams into active protection.',
+  },
+  {
+    icon: Flame,
+    title: 'Respects Safe Burn Zones',
+    desc: 'Exclude stoves, hearths, and controlled flames easily.',
+  },
+  {
+    icon: Clock,
+    title: '30-Second Verification',
+    desc: 'Confirm or dismiss alerts before emergency dispatch.',
+  },
+  {
+    icon: MapPin,
+    title: 'Direct Responder Routing',
+    desc: 'Shares live snapshot proof and exact GPS coordinates.',
+  },
 ];
 
-const LandingPage = () => {
+const HAZARD_FACTS = [
+  {
+    label: 'Rapid Escalation',
+    headline: 'Under 3 minutes to flashover',
+    body: 'Modern synthetic furniture, packaging, and electrical insulation ignite and spread dramatically faster than legacy timber—leaving only a narrow window for intervention.',
+  },
+  {
+    label: 'The Silent Risk',
+    headline: 'Smoke outpaces visible flame',
+    body: 'Toxic smoke fills corridors and damages inventory long before flames cross a room. Catching faint plumes early protects both people and high-value stock.',
+  },
+  {
+    label: 'The Ceiling Blind Spot',
+    headline: 'Point alarms wait for heat to climb',
+    body: 'In warehouses, loading docks, outdoor yards, or tall lobbies, drafts disperse smoke away from ceiling sensors. Cameras at eye level spot ignition on contact.',
+  },
+];
+
+const WORKFLOW_STEPS = [
+  {
+    step: '01',
+    title: 'Connect Any Property Camera',
+    body: 'Enroll your facility address and automatically detect locally connected cameras—or add RTSP network streams—without replacing existing security infrastructure.',
+  },
+  {
+    step: '02',
+    title: 'Exclude Routine Flame Areas',
+    body: 'Outline cooktops, furnaces, or welding stations directly over your camera preview so expected heat sources stay uninterrupted while surrounding zones stay guarded.',
+  },
+  {
+    step: '03',
+    title: 'Review With a 30-Second Window',
+    body: 'When sustained fire or smoke appears, your console sounds an immediate visual interrupt with a live snapshot and optional PIN cancel to stop accidental dispatches.',
+  },
+  {
+    step: '04',
+    title: 'Automatic Fire Station Dispatch',
+    body: 'Uncancelled alerts immediately notify registered WhatsApp and email contacts and deliver exact GPS coordinates, owner details, and camera proof to responders.',
+  },
+];
+
+const ENVIRONMENTS = [
+  {
+    icon: Building2,
+    title: 'Warehouses & Logistics',
+    body: 'High roofs delay ceiling smoke detectors until fires grow critical. Eye-level cameras spot ignition right across open aisles and racking.',
+  },
+  {
+    icon: Utensils,
+    title: 'Commercial Kitchens',
+    body: 'Draw custom safe zones over cooktops so culinary flare-ups stay uninterrupted while storage rooms and exhaust hoods remain guarded.',
+  },
+  {
+    icon: Wrench,
+    title: 'Workshops & Garages',
+    body: 'Safeguard electrical panels, battery racks, and material bays after hours with automated WhatsApp and station alerts.',
+  },
+  {
+    icon: Home,
+    title: 'Homes & Apartments',
+    body: 'Protect living spaces, basements, and parking bays with your existing cameras and a simple PIN to prevent false alarm rollouts.',
+  },
+];
+
+const FAQ_ITEMS = [
+  {
+    q: 'Do we need to replace our existing CCTV or IP cameras?',
+    a: 'No. AgniShakti works with standard USB cameras attached to a workstation as well as network RTSP camera streams. You can auto-detect attached cameras in one click and choose exactly which feeds to monitor.',
+  },
+  {
+    q: 'What happens if a kitchen stove, candle, or welding torch is in frame?',
+    a: 'You can draw custom safe burn zones directly over any camera view. Flames inside those marked zones are ignored automatically, while unexpected fire or smoke anywhere else in the room triggers protection.',
+  },
+  {
+    q: 'Can we test recorded footage without alerting the fire department?',
+    a: 'Yes. Every owner dashboard includes a dedicated Video Diagnostics mode that processes sample clips privately with zero responder notifications, WhatsApp messages, or emergency dispatches.',
+  },
+  {
+    q: 'How do scheduled Mock Drills work?',
+    a: 'When your organization wants to test end-to-end readiness, the Mock Drill panel sends a full escalation to your assigned fire station—visibly stamped as a Mock Drill so dispatchers know immediately it is an exercise.',
+  },
+  {
+    q: 'Who can access the Fire Station Responder console?',
+    a: 'Public registration is strictly restricted to property owners. Fire station and responder credentials are created and issued exclusively by system administrators to guarantee dispatch integrity.',
+  },
+];
+
+export default function LandingPage() {
+  const { currentUser } = useAuth();
   const router = useRouter();
-  const [modalState, setModalState] = useState(null);
-  const [showSignIn, setShowSignIn] = useState(false);
-  const { currentUser, loading } = useAuth();
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [currentVideoIndex, setCurrentVideoIndex] = useState(0);
-  const [isVideoPlaying, setIsVideoPlaying] = useState(true);
-  const [isVideoMuted, setIsVideoMuted] = useState(true);
-  const [providerPassword, setProviderPassword] = useState('');
+  const [dashboardHref, setDashboardHref] = useState(null);
+  const [openFaq, setOpenFaq] = useState(0);
 
-  
-  // Form states (simplified - no longer needed for basic registration)
-  const [ownerForm, setOwnerForm] = useState({});
-  const [providerForm, setProviderForm] = useState({});
-  // useEffect(() => {
-  //   if (!loading && currentUser) {
-  //     // User is authenticated with Firebase, now check their role in Firestore
-  //     checkUserRoleAndRedirect(currentUser.email);
-  //   }
-  // }, [currentUser, loading]);
-
-  // Video controls
-  const nextVideo = () => {
-    setCurrentVideoIndex((prev) => (prev + 1) % VIDEO_PLAYLIST.length);
-  };
-
-  const togglePlayPause = () => {
-    const video = document.getElementById('background-video');
-    if (video) {
-      if (isVideoPlaying) {
-        video.pause();
-      } else {
-        video.play();
-      }
-      setIsVideoPlaying(!isVideoPlaying);
+  useEffect(() => {
+    let active = true;
+    if (!currentUser?.email) {
+      setDashboardHref(null);
+      return;
     }
-  };
-
-  const toggleMute = () => {
-    const video = document.getElementById('background-video');
-    if (video) {
-      video.muted = !isVideoMuted;
-      setIsVideoMuted(!isVideoMuted);
-    }
-  };
-
-  const checkUserRoleAndRedirect = async (email) => {
-  try {
-    const response = await axios.post('/auth/login', { email });
-    const { user } = response.data;
-      if (user.role === 'owner') {
-        router.push('/owner-dashboard');
-    } else if (user.role === 'provider') {
-      router.push('/provider/dashboard');
-    }
-  } catch (err) {
-    // User is not registered in Firestore, show the registration modals
-    // Only log error if it's not a 404 (user not found)
-    if (err.response?.status !== 404) {
-      console.error('Error checking user role:', err);
-    }
-    setModalState('choose-role'); // A new state to prompt role selection
-  }
-};
-
-  const showToast = (message, type = 'success') => {
-    // You can implement a proper toast notification here
-    alert(message);
-  };
-
-  const handleOwnerRegister = async (e) => {
-    e.preventDefault();
-    if (!currentUser) return;
-    
-    setIsLoading(true);
-    setError('');
-    
-    try {
-      console.log('Starting owner registration for:', currentUser.email);
-      console.log('User data:', {
-        email: currentUser.email,
-        name: currentUser.displayName,
-        role: 'owner'
-      });
-      
-      // Register user with basic info only
-      const userResponse = await axios.post('/auth/register', {
-        email: currentUser.email,
-        name: currentUser.displayName,
-        role: 'owner'
-      });
-      
-      console.log('User registration response:', userResponse.data);
-      
-      showToast('Registration successful! Redirecting to dashboard...');
-      setModalState(null);
-      setOwnerForm({});
-      
-      // Redirect to owner dashboard
-      router.push('/owner-dashboard');
-    } catch (err) {
-      console.error('Owner registration error:', err);
-      console.error('Error response:', err.response?.data);
-      console.error('Error status:', err.response?.status);
-      
-      if (err.response?.status === 400) {
-        setError(err.response?.data?.error || 'Invalid registration data');
-      } else if (err.response?.status === 500) {
-        setError('Server error. Please try again later.');
-      } else {
-        setError(err.response?.data?.error || 'Registration failed');
-      }
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-// Replace the old handleProviderRegister function with this
-const handleProviderRegister = async (e) => {
-    e.preventDefault();
-    if (!currentUser) return;
-
-    // Hardcoded password for this example
-    const CORRECT_PASSWORD = 'password123'; 
-
-    // Check if the entered password is correct
-    if (providerPassword !== CORRECT_PASSWORD) {
-        setError('Incorrect password. Please try again.');
-        // Don't proceed with the registration
-        return;
-    }
-
-    setIsLoading(true);
-    setError('');
-
-    try {
-        console.log('Starting provider registration for:', currentUser.email);
-        console.log('User data:', {
-            email: currentUser.email,
-            name: currentUser.displayName,
-            role: 'provider'
-        });
-
-        const userResponse = await axios.post('/auth/register', {
-            email: currentUser.email,
-            name: currentUser.displayName,
-            role: 'provider'
-        });
-
-        console.log('User registration response:', userResponse.data);
-
-        showToast('Registration successful! Redirecting to dashboard...');
-        setModalState(null);
-        setProviderForm({});
-
-        router.push('/provider/dashboard');
-    } catch (err) {
-        console.error('Provider registration error:', err);
-        console.error('Error response:', err.response?.data);
-        console.error('Error status:', err.response?.status);
-
-        if (err.response?.status === 400) {
-            setError(err.response?.data?.error || 'Invalid registration data');
-        } else if (err.response?.status === 500) {
-            setError('Server error. Please try again later.');
-        } else {
-            setError(err.response?.data?.error || 'Registration failed');
+    fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: currentUser.email }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.user?.role) {
+          setDashboardHref(getDashboardPathForRole(data.user.role));
         }
-    } finally {
-        setIsLoading(false);
-    }
-};
-
-// In LandingPage.jsx
-const handleLogin = async () => {
-  // Add a guard clause to prevent multiple calls
-  if (isLoading || !currentUser) {
-    return;
-  }
-
-  setIsLoading(true);
-  setError('');
-
-  try {
-    const response = await axios.post('/auth/login', { email: currentUser.email });
-    const { user } = response.data;
-    const { role } = user;
-    if (role === 'owner') {
-      router.push('/owner-dashboard');
-    } else if (role === 'provider') {
-      router.push('/provider/dashboard');
-    }
-  } catch (err) {
-    if (err.response?.status === 404) {
-      setError('User not found. Please register first.');
-      setModalState('choose-role');
-    } else {
-      setError(err.response?.data?.error || 'Login failed');
-    }
-  } finally {
-    // This is crucial: make sure loading is set to false in all cases.
-    setIsLoading(false);
-  }
-};
- 
-
-  // Show SignIn component if needed
-  if (showSignIn) {
-    return (
-      <div className="relative">
-        <SignIn />
-        <button
-          onClick={() => setShowSignIn(false)}
-          className="absolute top-4 left-4 z-50 px-4 py-2 bg-white/10 backdrop-blur-md border border-white/20 rounded-xl text-white hover:bg-white/20 transition-all duration-300 flex items-center gap-2"
-        >
-          <X className="w-4 h-4" />
-          Back to Home
-        </button>
-      </div>
-    );
-  }
+      })
+      .catch(() => {
+        if (active) setDashboardHref(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.email]);
 
   return (
-    <div className="min-h-screen relative overflow-hidden">
-      {/* Background Video */}
-      <div className="fixed inset-0 z-0">
-        <video
-          id="background-video"
-          key={currentVideoIndex}
-          autoPlay
-        //   loop
-          muted={isVideoMuted}
-          playsInline
-          className="w-full h-full object-cover"
-          onEnded={nextVideo}
-        >
-          <source src={VIDEO_PLAYLIST[currentVideoIndex]} type="video/mp4" />
-        </video>
-        <div className="absolute inset-0 bg-gradient-to-br from-slate-900/90 via-slate-800/80 to-slate-900/90 backdrop-blur-[2px]" />
-      </div>
+    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA] selection:bg-[#DC2626] selection:text-white">
+      {/* Minimal Header — Brand Left, Single Login CTA Right */}
+      <header className="sticky top-0 z-40 border-b border-zinc-800/80 bg-[#09090B]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
+          <BrandMark href="/" subtitle="Visual Fire Protection" />
 
-
-      {/* Main Content */}
-      <div className="relative z-10">
-        {/* Hero Section */}
-        <section className="min-h-screen flex items-center justify-center px-4">
-          <div className="max-w-7xl mx-auto text-center">
-            <motion.div
-              initial={{ opacity: 0, y: 50 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.8 }}
-              className="mb-8"
-            >
-              <motion.div
-                initial={{ opacity: 0, scale: 0.8 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ duration: 1, delay: 0.2 }}
-                className="inline-flex items-center gap-3 px-6 py-3 bg-gradient-to-r from-orange-500/20 to-red-500/20 backdrop-blur-md border border-orange-500/30 rounded-full text-orange-300 mb-8"
+          <div className="flex items-center gap-3">
+            {dashboardHref ? (
+              <button
+                type="button"
+                onClick={() => router.push(dashboardHref)}
+                className="inline-flex items-center gap-2 bg-[#DC2626] hover:bg-[#B91C1C] px-4 py-2 text-xs font-semibold tracking-wide text-white rounded-[2px] transition-colors"
               >
-                <Shield className="w-5 h-5" />
-                <span className="text-sm font-medium">AI-Powered Fire Safety System</span>
-              </motion.div>
-              
-              <h1 className="text-5xl md:text-7xl lg:text-8xl font-bold bg-gradient-to-r from-white via-gray-200 to-gray-400 bg-clip-text text-transparent mb-6 leading-tight">
-                Intelligent Fire Safety,
-                <br />
-                <span className="bg-gradient-to-r from-orange-400 to-red-500 bg-clip-text text-transparent">
-                  Instant Peace of Mind
-                </span>
-              </h1>
-              
-              <p className="text-xl md:text-2xl text-gray-300 max-w-3xl mx-auto mb-12 leading-relaxed">
-                Advanced AI monitoring that detects fire hazards in real-time and instantly alerts both 
-                property owners and emergency responders for rapid intervention.
-              </p>
-            </motion.div>
-
-            {/* Action Buttons */}
-            <motion.div
-              initial={{ opacity: 0, y: 30 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.8, delay: 0.4 }}
-              className="flex flex-col md:flex-row gap-6 justify-center items-center"
-            >
-              <motion.button
-                whileHover={{ scale: 1.05, y: -2 }}
-                whileTap={{ scale: 0.98 }}
-                onClick={() => {
-                  if (currentUser) {
-                    setModalState('owner-register');
-                  } else {
-                    setShowSignIn(true);
-                  }
-                }}
-                className="group px-8 py-4 bg-gradient-to-r from-orange-500 to-red-600 text-white rounded-2xl font-semibold text-lg shadow-2xl hover:shadow-orange-500/25 transition-all duration-300 border border-orange-400/20"
+                Open Dashboard
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <Link
+                href="/login"
+                className="inline-flex items-center gap-2 border border-zinc-700 hover:border-white bg-[#111114] px-4 py-2 text-xs font-semibold tracking-wide text-white rounded-[2px] transition-colors"
               >
-                <div className="flex items-center gap-3">
-                  <Shield className="w-6 h-6 group-hover:rotate-12 transition-transform duration-300" />
-                  Secure My Property
-                </div>
-              </motion.button>
-
-              <motion.button
-                whileHover={{ scale: 1.05, y: -2 }}
-                whileTap={{ scale: 0.98 }}
-                onClick={() => {
-                  if (currentUser) {
-                    setModalState('provider-register');
-                  } else {
-                    setShowSignIn(true);
-                  }
-                }}
-                className="group px-8 py-4 bg-white/10 backdrop-blur-md border border-white/20 text-white rounded-2xl font-semibold text-lg hover:bg-white/20 transition-all duration-300 shadow-xl"
-              >
-                <div className="flex items-center gap-3">
-                  <Users className="w-6 h-6 group-hover:scale-110 transition-transform duration-300" />
-                  Join as Responder
-                </div>
-              </motion.button>
-
-              <motion.button
-                whileHover={{ scale: 1.05, y: -2 }}
-                whileTap={{ scale: 0.98 }}
-                onClick={() => {
-                  if (currentUser) {
-                    handleLogin();
-                  } else {
-                    setShowSignIn(true);
-                  }
-                }}
-                className="group px-8 py-4 bg-white/5 backdrop-blur-md border border-white/10 text-white rounded-2xl font-semibold text-lg hover:bg-white/10 transition-all duration-300"
-              >
-                <div className="flex items-center gap-3">
-                  <User className="w-6 h-6 group-hover:scale-110 transition-transform duration-300" />
-                  {currentUser ? 'Continue to Dashboard' : 'Login'}
-                </div>
-              </motion.button>
-            </motion.div>
+                Sign In
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            )}
           </div>
-        </section>
+        </div>
+      </header>
 
-        {/* Features Section */}
-        <section className="py-32 px-4">
-          <div className="max-w-7xl mx-auto">
-            <motion.div
-              initial={{ opacity: 0, y: 30 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true }}
-              transition={{ duration: 0.8 }}
-              className="text-center mb-20"
-            >
-              <h2 className="text-4xl md:text-6xl font-bold text-white mb-6">
-                Why Choose <span className="bg-gradient-to-r from-orange-400 to-red-500 bg-clip-text text-transparent">AgniShakti</span>
-              </h2>
-              <p className="text-xl text-gray-400 max-w-3xl mx-auto">
-                Cutting-edge technology meets life-saving emergency response
+      {/* Full-Bleed Hero with Background Video + Ambient Fading Whispers + Bottom 4-Pillar Strip */}
+      <section className="relative min-h-[calc(100vh-4rem)] flex flex-col justify-between overflow-hidden border-b border-zinc-800">
+        {/* Background Video */}
+        <div className="pointer-events-none absolute inset-0 z-0">
+          <video
+            src="/uploads/dashboard_bg.mp4"
+            autoPlay
+            muted
+            loop
+            playsInline
+            className="h-full w-full object-cover opacity-45"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#09090B]/70 via-[#09090B]/55 to-[#09090B]" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#09090B]/90 via-[#09090B]/50 to-transparent" />
+        </div>
+
+        {/* Asymmetric Staggered Editorial Whispers emerging from the video */}
+        <AmbientHeroWhispers />
+
+        {/* Main Centerpiece Canvas */}
+        <div className="relative z-10 mx-auto max-w-7xl w-full px-4 sm:px-6 lg:px-8 pt-24 pb-16 sm:pt-32 sm:pb-20 my-auto">
+          <div className="max-w-3xl">
+            <h1 className="font-display text-4xl sm:text-6xl lg:text-[68px] font-bold tracking-tight leading-[1.05] text-white">
+              Stop Fires Before
+              <br />
+              They Claim <span className="text-[#DC2626]">Everything.</span>
+            </h1>
+
+            {/* Horizontal Split Row: Crisp White Pill CTA + Vertical Hairline + Concise Human Value */}
+            <div className="mt-10 flex flex-col sm:flex-row sm:items-center gap-6 sm:gap-8">
+              <Link
+                href={dashboardHref || '/login'}
+                className="inline-flex items-center justify-between gap-4 rounded-full bg-white hover:bg-zinc-200 pl-6 pr-2.5 py-2.5 text-sm font-semibold text-[#09090B] transition-colors shrink-0 w-fit"
+              >
+                <span>{dashboardHref ? 'Open Your Console' : 'Protect Your Space'}</span>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#09090B] text-white">
+                  <ArrowRight className="h-4 w-4" />
+                </span>
+              </Link>
+
+              <div className="hidden sm:block h-12 w-px bg-zinc-700 shrink-0" />
+
+              <p className="max-w-md text-sm sm:text-base leading-relaxed text-zinc-300">
+                Turn your everyday security cameras into an active fire lookout. Detect flames and early smoke in seconds, avoid false alarms, and dispatch responders automatically.
               </p>
-            </motion.div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
-              {[
-                {
-                  icon: Eye,
-                  title: "AI-Powered Detection",
-                  description: "Advanced computer vision instantly identifies fire hazards with 99%+ accuracy",
-                  color: "from-blue-400 to-cyan-400"
-                },
-                {
-                  icon: Zap,
-                  title: "Lightning Fast Alerts",
-                  description: "Real-time notifications reach you and emergency services within seconds",
-                  color: "from-yellow-400 to-orange-400"
-                },
-                {
-                  icon: Camera,
-                  title: "24/7 Monitoring",
-                  description: "Continuous surveillance ensures your property is always protected",
-                  color: "from-purple-400 to-pink-400"
-                },
-                {
-                  icon: Bell,
-                  title: "Smart Integration",
-                  description: "Seamlessly connects with fire departments and emergency responders",
-                  color: "from-green-400 to-emerald-400"
-                }
-              ].map((feature, index) => (
-                <motion.div
-                  key={index}
-                  initial={{ opacity: 0, y: 30 }}
-                  whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true }}
-                  transition={{ duration: 0.6, delay: index * 0.1 }}
-                  whileHover={{ y: -10, scale: 1.02 }}
-                  className="group relative"
-                >
-                  <div className="h-full p-8 bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl hover:bg-white/10 hover:border-white/20 transition-all duration-500 shadow-2xl">
-                    <motion.div
-                      whileHover={{ rotate: 360, scale: 1.1 }}
-                      transition={{ duration: 0.6 }}
-                      className={`w-16 h-16 bg-gradient-to-r ${feature.color} rounded-2xl flex items-center justify-center mb-6 shadow-lg`}
-                    >
-                      <feature.icon className="w-8 h-8 text-white" />
-                    </motion.div>
-                    <h3 className="text-2xl font-bold text-white mb-4 group-hover:text-transparent group-hover:bg-gradient-to-r group-hover:from-white group-hover:to-gray-300 group-hover:bg-clip-text transition-all duration-300">
-                      {feature.title}
-                    </h3>
-                    <p className="text-gray-400 leading-relaxed group-hover:text-gray-300 transition-colors duration-300">
-                      {feature.description}
-                    </p>
-                  </div>
-                </motion.div>
-              ))}
             </div>
           </div>
-        </section>
-      </div>
+        </div>
 
-      {/* Modals */}
-      <AnimatePresence>
-        {modalState && !loading && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-            onClick={(e) => e.target === e.currentTarget && setModalState(null)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="w-full max-w-md bg-white/10 backdrop-blur-2xl border border-white/20 rounded-3xl shadow-2xl overflow-hidden"
-            >
-              {/* Modal Header */}
-              <div className="flex items-center justify-between p-6 border-b border-white/10">
-                <h2 className="text-2xl font-bold text-white">
-                  {modalState === 'owner-register' && 'Secure Your Property'}
-                  {modalState === 'provider-register' && 'Join as Responder'}
-                  {modalState === 'login' && 'Welcome Back'}
-                  {modalState === 'choose-role' && 'Choose Your Role'}
-                </h2>
-                <motion.button
-                  whileHover={{ scale: 1.1 }}
-                  whileTap={{ scale: 0.9 }}
-                  onClick={() => setModalState(null)}
-                  className="p-2 hover:bg-white/10 rounded-xl transition-colors"
-                >
-                  <X className="w-5 h-5 text-gray-400" />
-                </motion.button>
-              </div>
-
-              {/* Modal Content */}
-              <div className="p-6">
-                {error && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    className="mb-4 p-3 bg-red-500/20 border border-red-500/30 rounded-xl text-red-300 text-sm"
-                  >
-                    {error}
-                  </motion.div>
-                )}
-
-                {!currentUser ? (
-                    <motion.div
-                        initial={{ opacity: 0, scale: 0.9 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        className="p-6 text-center"
-                    >
-                        <h3 className="text-xl font-semibold text-white mb-4">You are not logged in.</h3>
-                        <p className="text-gray-300 mb-6">Please log in to continue.</p>
-                        <button
-                        onClick={() => router.push('/signin')}
-                        className="px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
-                        >
-                        Go to Sign In
-                        </button>
-                    </motion.div>
-                    ) : (
-                  <>
-                    {modalState === 'owner-register' && (
-                      <div className="text-center space-y-6">
-                        <div className="p-6 bg-white/5 rounded-2xl border border-white/10">
-                          <div className="w-20 h-20 bg-gradient-to-r from-orange-400 to-red-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <Shield className="w-10 h-10 text-white" />
-                          </div>
-                          <h3 className="text-xl font-semibold text-white mb-2">Property Owner Registration</h3>
-                          <p className="text-gray-300 mb-2">Email: {currentUser?.email}</p>
-                          <p className="text-gray-300 mb-4">Name: {currentUser?.displayName}</p>
-                          <p className="text-gray-400 text-sm">You will be registered as a property owner. You can add your property details later in the dashboard.</p>
-                        </div>
-                        
-                        <div className="space-y-3">
-                          <motion.button
-                            whileHover={{ scale: 1.02 }}
-                            whileTap={{ scale: 0.98 }}
-                            onClick={handleOwnerRegister}
-                            disabled={isLoading}
-                            className="w-full px-6 py-4 bg-gradient-to-r from-orange-500 to-red-600 text-white rounded-xl font-semibold hover:from-orange-600 hover:to-red-700 transition-all duration-300 disabled:opacity-50 shadow-lg"
-                          >
-                            {isLoading ? 'Registering...' : 'Register as Property Owner'}
-                          </motion.button>
-                          <motion.button
-                            whileHover={{ scale: 1.02 }}
-                            whileTap={{ scale: 0.98 }}
-                            type="button"
-                            onClick={() => setModalState('choose-role')}
-                            className="w-full px-6 py-3 bg-white/10 text-white rounded-xl font-medium hover:bg-white/20 transition-all duration-300"
-                          >
-                            Back to Role Selection
-                          </motion.button>
-                        </div>
-                      </div>
-                    )}
-
-                    {modalState === 'provider-register' && (
-                      <div className="text-center space-y-6">
-                        <div className="p-6 bg-white/5 rounded-2xl border border-white/10">
-                          <div className="w-20 h-20 bg-gradient-to-r from-blue-400 to-purple-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <Users className="w-10 h-10 text-white" />
-                          </div>
-                          <h3 className="text-xl font-semibold text-white mb-2">Emergency Responder Registration</h3>
-                          <p className="text-gray-300 mb-2">Email: {currentUser?.email}</p>
-                          <p className="text-gray-300 mb-4">Name: {currentUser?.displayName}</p>
-                          <p className="text-gray-400 text-sm">You will be registered as an emergency responder. You can add your station details later in the dashboard.</p>
-                        </div>
-                        <input
-                            type="password"
-                            value={providerPassword}
-                            onChange={(e) => setProviderPassword(e.target.value)}
-                            placeholder="Enter Secret Password"
-                            className="w-full px-4 py-3 bg-white/5 rounded-xl border border-white/10 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all duration-300"
-                        />
-                        <div className="space-y-3">
-                          <motion.button
-                            whileHover={{ scale: 1.02 }}
-                            whileTap={{ scale: 0.98 }}
-                            onClick={handleProviderRegister}
-                            disabled={isLoading}
-                            className="w-full px-6 py-4 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-xl font-semibold hover:from-blue-600 hover:to-purple-700 transition-all duration-300 disabled:opacity-50 shadow-lg"
-                          >
-                            {isLoading ? 'Registering...' : 'Register as Emergency Responder'}
-                          </motion.button>
-                          <motion.button
-                            whileHover={{ scale: 1.02 }}
-                            whileTap={{ scale: 0.98 }}
-                            type="button"
-                            onClick={() => setModalState('choose-role')}
-                            className="w-full px-6 py-3 bg-white/10 text-white rounded-xl font-medium hover:bg-white/20 transition-all duration-300"
-                          >
-                            Back to Role Selection
-                          </motion.button>
-                        </div>
-                      </div>
-                    )}
-
-                    {modalState === 'login' && (
-                      <div className="text-center space-y-6">
-                        <div className="p-6 bg-white/5 rounded-2xl border border-white/10">
-                          <div className="w-20 h-20 bg-gradient-to-r from-green-400 to-blue-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <User className="w-10 h-10 text-white" />
-                          </div>
-                          <p className="text-gray-300 mb-2">Signed in as:</p>
-                          <p className="text-white font-semibold text-lg">{currentUser.displayName}</p>
-                          <p className="text-gray-400">{currentUser.email}</p>
-                        </div>
-                        
-                        <motion.button
-                          whileHover={{ scale: 1.02 }}
-                          whileTap={{ scale: 0.98 }}
-                          onClick={handleLogin}
-                          disabled={isLoading}
-                          className="w-full px-6 py-4 bg-gradient-to-r from-green-500 to-emerald-600 text-white rounded-xl font-semibold hover:from-green-600 hover:to-emerald-700 transition-all duration-300 disabled:opacity-50 shadow-lg"
-                        >
-                          {isLoading ? 'Signing In...' : 'Continue to Dashboard'}
-                        </motion.button>
-                      </div>
-                    )}
-
-                    {modalState === 'choose-role' && (
-                      <div className="text-center space-y-6">
-                        <div className="p-6 bg-white/5 rounded-2xl border border-white/10">
-                          <div className="w-20 h-20 bg-gradient-to-r from-orange-400 to-red-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <User className="w-10 h-10 text-white" />
-                          </div>
-                          {currentUser ? (
-                            <>
-                              <p className="text-gray-300 mb-2">Welcome, {currentUser.displayName}!</p>
-                              <p className="text-gray-400 mb-4">Please choose your role to continue:</p>
-                            </>
-                          ) : (
-                            <>
-                              <p className="text-gray-300 mb-2">Welcome to AgniShakti!</p>
-                              <p className="text-gray-400 mb-4">Please sign in first, then choose your role:</p>
-                            </>
-                          )}
-                        </div>
-                        
-                        {currentUser ? (
-                          <div className="space-y-4">
-                            <motion.button
-                              whileHover={{ scale: 1.02 }}
-                              whileTap={{ scale: 0.98 }}
-                              onClick={() => setModalState('owner-register')}
-                              className="w-full px-6 py-4 bg-gradient-to-r from-orange-500 to-red-600 text-white rounded-xl font-semibold hover:from-orange-600 hover:to-red-700 transition-all duration-300 shadow-lg flex items-center justify-center gap-3"
-                            >
-                              <Shield className="w-5 h-5" />
-                              Property Owner
-                            </motion.button>
-                            
-                            <motion.button
-                              whileHover={{ scale: 1.02 }}
-                              whileTap={{ scale: 0.98 }}
-                              onClick={() => setModalState('provider-register')}
-                              className="w-full px-6 py-4 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-xl font-semibold hover:from-blue-600 hover:to-purple-700 transition-all duration-300 shadow-lg flex items-center justify-center gap-3"
-                            >
-                              <Users className="w-5 h-5" />
-                              Emergency Responder
-                            </motion.button>
-                          </div>
-                        ) : (
-                          <div className="space-y-4">
-                            <motion.button
-                              whileHover={{ scale: 1.02 }}
-                              whileTap={{ scale: 0.98 }}
-                              onClick={() => setShowSignIn(true)}
-                              className="w-full px-6 py-4 bg-gradient-to-r from-green-500 to-emerald-600 text-white rounded-xl font-semibold hover:from-green-600 hover:to-emerald-700 transition-all duration-300 shadow-lg flex items-center justify-center gap-3"
-                            >
-                              <User className="w-5 h-5" />
-                              Sign In to Continue
-                            </motion.button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Floating Action Button for Video Controls (Mobile) */}
-      <motion.div
-        initial={{ opacity: 0, scale: 0 }}
-        animate={{ opacity: 1, scale: 1 }}
-        transition={{ delay: 2 }}
-        className="fixed bottom-6 right-6 z-50 md:hidden"
-      >
-        <motion.button
-          whileHover={{ scale: 1.1 }}
-          whileTap={{ scale: 0.9 }}
-          onClick={togglePlayPause}
-          className="p-4 bg-gradient-to-r from-orange-500 to-red-600 rounded-full text-white shadow-2xl hover:shadow-orange-500/25 transition-all duration-300"
-        >
-          {isVideoPlaying ? <Pause size={24} /> : <Play size={24} />}
-        </motion.button>
-      </motion.div>
-
-      {/* Ambient Particles Effect */}
-      <div className="fixed inset-0 overflow-hidden pointer-events-none z-5">
-        {[...Array(20)].map((_, i) => (
-          <motion.div
-            key={i}
-            className="absolute w-1 h-1 bg-orange-400/30 rounded-full"
-            initial={{
-              x: Math.random() * window.innerWidth,
-              y: window.innerHeight + 10,
-            }}
-            animate={{
-              y: -10,
-              x: Math.random() * window.innerWidth,
-            }}
-            transition={{
-              duration: Math.random() * 10 + 10,
-              repeat: Infinity,
-              ease: "linear",
-              delay: Math.random() * 10,
-            }}
-          />
-        ))}
-      </div>
-
-      {/* Stats Section */}
-      <section className="py-20 px-4 relative z-10">
-        <div className="max-w-7xl mx-auto">
-          <motion.div
-            initial={{ opacity: 0, y: 30 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            className="grid grid-cols-2 md:grid-cols-4 gap-8"
-          >
-            {[
-              { number: "92%", label: "Detection Accuracy", icon: Eye },
-              { number: "<3s", label: "Response Time", icon: Zap },
-              { number: "24/7", label: "Monitoring", icon: Shield },
-              { number: "1000+", label: "Lives Protected", icon: Users },
-            ].map((stat, index) => (
-              <motion.div
-                key={index}
-                initial={{ opacity: 0, scale: 0.5 }}
-                whileInView={{ opacity: 1, scale: 1 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.6, delay: index * 0.1 }}
-                whileHover={{ scale: 1.05 }}
-                className="text-center p-6 bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl hover:bg-white/10 transition-all duration-300"
-              >
-                <motion.div
-                  whileHover={{ rotate: 360 }}
-                  transition={{ duration: 0.6 }}
-                  className="w-12 h-12 bg-gradient-to-r from-orange-400 to-red-500 rounded-xl flex items-center justify-center mx-auto mb-4"
-                >
-                  <stat.icon className="w-6 h-6 text-white" />
-                </motion.div>
-                <div className="text-3xl md:text-4xl font-bold text-white mb-2 bg-gradient-to-r from-white to-gray-300 bg-clip-text text-transparent">
-                  {stat.number}
-                </div>
-                <div className="text-gray-400 text-sm md:text-base">
-                  {stat.label}
-                </div>
-              </motion.div>
-            ))}
-          </motion.div>
+        {/* Bottom 4-Column Feature Bar */}
+        <div className="relative z-10 border-t border-zinc-800/90 bg-[#09090B]/90 backdrop-blur-md">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+              {HERO_PILLARS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <div key={item.title} className="flex items-start gap-3.5">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-[#111114] text-[#DC2626]">
+                      <Icon className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h2 className="text-sm font-semibold text-white">{item.title}</h2>
+                      <p className="mt-0.5 text-xs leading-relaxed text-zinc-400">{item.desc}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </section>
 
-      {/* Footer */}
-      <footer className="py-12 px-4 border-t border-white/10 bg-black/20 backdrop-blur-md relative z-10">
-        <div className="max-w-7xl mx-auto text-center">
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            className="mb-8"
-          >
-            <h3 className="text-2xl font-bold text-white mb-2">AgniShakti</h3>
-            <p className="text-gray-400">Intelligent Fire Safety for a Safer Tomorrow</p>
-          </motion.div>
-          
-          <motion.div
-            initial={{ opacity: 0 }}
-            whileInView={{ opacity: 1 }}
-            viewport={{ once: true }}
-            transition={{ delay: 0.2 }}
-            className="flex justify-center items-center space-x-6 text-gray-400"
-          >
-            <span>© 2024 AgniShakti. All rights reserved.</span>
-            <div className="flex space-x-4">
-              <motion.div
-                whileHover={{ scale: 1.2 }}
-                className="w-2 h-2 bg-orange-400 rounded-full"
-              />
-              <motion.div
-                whileHover={{ scale: 1.2 }}
-                className="w-2 h-2 bg-red-400 rounded-full"
-              />
-              <motion.div
-                whileHover={{ scale: 1.2 }}
-                className="w-2 h-2 bg-yellow-400 rounded-full"
-              />
+      {/* Section 2: White Editorial Contrast — The Reality of Fire */}
+      <section className="bg-white text-[#09090B] border-b border-zinc-200">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-20 sm:py-28">
+          <div className="grid lg:grid-cols-12 gap-12 items-start">
+            <div className="lg:col-span-5">
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#DC2626]">
+                The Reality of Fire
+              </p>
+              <h2 className="mt-3 font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#09090B] leading-tight">
+                By the time a ceiling alarm reacts, minutes are already lost.
+              </h2>
+              <p className="mt-5 text-base leading-relaxed text-zinc-600">
+                Most fire protection relies on smoke rising slowly to a ceiling point sensor or waiting for someone nearby to notice and dial emergency services. When rooms are empty overnight or ceilings are high, that delay turns an isolated spark into total loss.
+              </p>
+              <p className="mt-4 text-base leading-relaxed text-zinc-600">
+                AgniShakti bridges that gap using the security cameras you already own—spotting visual signs of flame and smoke at eye level before heat ever reaches the roof.
+              </p>
             </div>
-          </motion.div>
+
+            <div className="lg:col-span-7 border border-zinc-200 divide-y divide-zinc-200 bg-zinc-50/50">
+              {HAZARD_FACTS.map((fact) => (
+                <div key={fact.label} className="p-7 bg-white">
+                  <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#DC2626]">
+                    {fact.label}
+                  </p>
+                  <h3 className="mt-2 text-xl font-semibold text-[#09090B]">{fact.headline}</h3>
+                  <p className="mt-2 text-sm leading-relaxed text-zinc-600">{fact.body}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: Dark Obsidian — How AgniShakti Works */}
+      <section className="bg-[#09090B] text-white border-b border-zinc-800">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-20 sm:py-28">
+          <div className="max-w-2xl mb-14">
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#DC2626]">
+              How It Works
+            </p>
+            <h2 className="mt-3 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white">
+              From first spark to verified responder dispatch.
+            </h2>
+            <p className="mt-4 text-base leading-relaxed text-zinc-400">
+              Designed to run quietly beside your daily operations—giving property owners clear control while giving fire stations actionable context.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 border border-zinc-800 divide-y md:divide-y-0 md:divide-x divide-zinc-800 bg-[#111114]">
+            {WORKFLOW_STEPS.map((item) => (
+              <div key={item.step} className="p-7 flex flex-col justify-between">
+                <div>
+                  <span className="font-mono text-xs font-semibold text-[#DC2626]">{item.step}</span>
+                  <h3 className="mt-4 text-lg font-semibold text-white">{item.title}</h3>
+                  <p className="mt-3 text-sm leading-relaxed text-zinc-400">{item.body}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 4: Light Editorial — Built for Both Sides of Safety */}
+      <section className="bg-[#F4F4F5] text-[#09090B] border-b border-zinc-200">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-20 sm:py-28">
+          <div className="max-w-2xl mb-12">
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#DC2626]">
+              Complete Platform
+            </p>
+            <h2 className="mt-3 font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#09090B]">
+              Clear tools for property owners. Actionable context for fire stations.
+            </h2>
+          </div>
+
+          <div className="grid lg:grid-cols-2 gap-6">
+            {/* Owners Card */}
+            <div className="bg-white border border-zinc-200 p-8 sm:p-10 flex flex-col justify-between">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-zinc-500">
+                  For Organizations &amp; Property Owners
+                </p>
+                <h3 className="mt-2 text-2xl font-bold text-[#09090B]">
+                  Site Monitoring &amp; Control
+                </h3>
+                <ul className="mt-6 space-y-3.5 text-sm text-zinc-600">
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Auto-discover attached cameras and toggle live protection per channel anytime.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>See live detection boxes directly on your camera stream to verify coverage visually.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Draw safe burn zones over stoves, kilns, or welding bays in seconds.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Set an alert abort PIN and emergency WhatsApp number per property.</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div className="mt-8 pt-6 border-t border-zinc-200 grid sm:grid-cols-2 gap-4">
+                <div className="p-4 bg-zinc-50 border border-zinc-200">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#09090B]">
+                    <Video className="w-4 h-4 text-emerald-600" />
+                    Private Video Testing
+                  </div>
+                  <p className="mt-1 text-xs text-zinc-600">
+                    Run recorded clips through your account privately without notifying responders.
+                  </p>
+                </div>
+                <div className="p-4 bg-zinc-50 border border-zinc-200">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#09090B]">
+                    <Radio className="w-4 h-4 text-amber-600" />
+                    Flagged Mock Drills
+                  </div>
+                  <p className="mt-1 text-xs text-zinc-600">
+                    Test live responder dispatch anytime—clearly labeled as a Mock Drill.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Responders Card */}
+            <div className="bg-[#09090B] text-white border border-zinc-800 p-8 sm:p-10 flex flex-col justify-between">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#DC2626]">
+                  For Fire Stations &amp; Responders
+                </p>
+                <h3 className="mt-2 text-2xl font-bold text-white">
+                  Verified Dispatch Command
+                </h3>
+                <ul className="mt-6 space-y-3.5 text-sm text-zinc-300">
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Real incidents and scheduled mock drills are clearly separated so crews never confuse an exercise for an active fire.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Inspect the captured camera snapshot, exact property GPS, map route, and owner phone number in one view.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Update response milestones live—Dispatched, En Route, On Scene, Resolved, or False Alarm—with audit notes.</span>
+                  </li>
+                  <li className="flex items-start gap-3">
+                    <Check className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span>Responder accounts are provisioned solely by administrators to keep dispatch channels locked and trusted.</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div className="mt-8 pt-6 border-t border-zinc-800 flex items-center justify-between text-xs text-zinc-400">
+                <span>Provisioned station credentials sign in via the same unified portal.</span>
+                <Link href="/login" className="text-white hover:text-[#DC2626] font-semibold inline-flex items-center gap-1 shrink-0 ml-4">
+                  Sign In <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 5: Built For Real Properties */}
+      <section className="bg-[#09090B] text-white border-b border-zinc-800">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-20 sm:py-28">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 border-b border-zinc-800 pb-8">
+            <div className="max-w-2xl">
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#DC2626]">
+                Where Organizations Deploy
+              </p>
+              <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white">
+                Built for spaces where ordinary alarms fall short.
+              </h2>
+            </div>
+            <p className="text-sm text-zinc-400 max-w-md">
+              From industrial floor plans to family homes, manage every camera, safe zone, and emergency contact in one quiet dashboard.
+            </p>
+          </div>
+
+          <div className="mt-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            {ENVIRONMENTS.map((env) => {
+              const Icon = env.icon;
+              return (
+                <div
+                  key={env.title}
+                  className="border border-zinc-800 bg-[#111114] p-6 rounded-[2px] flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="w-9 h-9 border border-zinc-700 bg-[#09090B] flex items-center justify-center text-[#DC2626]">
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <h3 className="mt-5 text-base font-semibold text-white">{env.title}</h3>
+                    <p className="mt-2 text-sm leading-relaxed text-zinc-400">{env.body}</p>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 6: White Editorial — Decision Maker FAQ */}
+      <section className="bg-white text-[#09090B] border-b border-zinc-200">
+        <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 py-20 sm:py-24">
+          <div className="text-center mb-12">
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#DC2626]">
+              Common Questions
+            </p>
+            <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#09090B]">
+              Everything to know before onboarding.
+            </h2>
+          </div>
+
+          <div className="border border-zinc-200 divide-y divide-zinc-200">
+            {FAQ_ITEMS.map((item, idx) => {
+              const isOpen = openFaq === idx;
+              return (
+                <div key={item.q} className="bg-white">
+                  <button
+                    type="button"
+                    onClick={() => setOpenFaq(isOpen ? -1 : idx)}
+                    className="w-full px-6 py-5 text-left flex items-center justify-between gap-4 hover:bg-zinc-50 transition-colors"
+                  >
+                    <span className="text-sm sm:text-base font-semibold text-[#09090B]">
+                      {item.q}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform duration-200 ${
+                        isOpen ? 'rotate-180 text-[#DC2626]' : ''
+                      }`}
+                    />
+                  </button>
+                  {isOpen && (
+                    <div className="px-6 pb-5 text-sm leading-relaxed text-zinc-600">
+                      {item.a}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 7: Final Conversion CTA */}
+      <section className="bg-[#111114] border-b border-zinc-800">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-16 sm:py-20 flex flex-col md:flex-row items-start md:items-center justify-between gap-8">
+          <div className="max-w-xl">
+            <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400 mb-3">
+              <ShieldCheck className="w-4 h-4" />
+              Ready in under two minutes
+            </div>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+              Put your cameras on watch today.
+            </h2>
+            <p className="mt-2 text-sm text-zinc-400">
+              Sign in to enroll your properties, test footage privately, or access your assigned fire station command view.
+            </p>
+          </div>
+
+          <Link
+            href={dashboardHref || '/login'}
+            className="inline-flex items-center gap-3 bg-[#DC2626] hover:bg-[#B91C1C] px-7 py-3.5 text-sm font-semibold text-white rounded-[2px] transition-colors shrink-0"
+          >
+            <span>{dashboardHref ? 'Go to Dashboard' : 'Sign In / Create Account'}</span>
+            <ArrowRight className="h-4 w-4" />
+          </Link>
+        </div>
+      </section>
+
+      {/* Minimal Product Footer */}
+      <footer className="bg-[#09090B] py-10">
+        <div className="mx-auto flex max-w-7xl flex-col sm:flex-row items-start sm:items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
+          <BrandMark href="/" subtitle="Visual Fire Protection" />
+          <div className="flex items-center gap-6 text-xs text-zinc-500">
+            <Link href="/login" className="hover:text-white transition-colors">
+              Sign In
+            </Link>
+            <span>&copy; {new Date().getFullYear()} AgniShakti</span>
+          </div>
         </div>
       </footer>
-
-      {/* Toast Notification Container */}
-      <div id="toast-container" className="fixed top-6 left-1/2 transform -translate-x-1/2 z-50" />
     </div>
   );
-};
-
-export default LandingPage;
+}

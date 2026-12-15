@@ -111,16 +111,28 @@ DEFAULT_CAMERA_ID=your_default_camera_id
   - `alertId`: Unique alert identifier
   - `cameraId`: Source camera ID
   - `houseId`: Associated house ID
-  - `detectedClass`: Detected object class
+  - `className`: Detected object class (`fire` or `smoke`)
   - `confidence`: Detection confidence score
   - `bbox`: Bounding box coordinates
-  - `status`: Alert status (`PENDING`, `CONFIRMED`, `NOTIFIED`, `CANCELLED`)
-  - `timestamp`: Detection timestamp
-  - `detectionImage`: Firebase Storage URL
-  - `geminiCheck`: AI verification results
-  - `sentEmails`: Email delivery status
+  - `status`: Alert status (`PENDING`, `CONFIRMED_BY_GEMINI`, `REJECTED_BY_GEMINI`, `SENDING_NOTIFICATIONS`, `NOTIFIED_COOLDOWN`, `CANCELLED_BY_USER`, `DISPATCHED`)
+  - `createdAt`: Detection timestamp
+  - `detectionImage`: Image URL (Python service or base64)
+  - `geminiCheck`: AI verification results `{ isFire, score, reason, fireIndicators, falsePositiveReasons, sensitive, sensitiveReason }`
+  - `sentEmails`: Email delivery status `{ ownerSent, stationSent }`
+  - `cooldownExpiresAt`: When cooldown ends
+  - `lastImageUpdate`: Last image refresh time
   - `canceledBy`: User who canceled (if applicable)
-  - `cancelNote`: Cancellation reason
+  - `canceledAt`: Cancellation timestamp
+
+### Responder Locations Collection (`responderLocations`)
+- **Document ID**: Responder ID or email
+- **Fields**:
+  - `responderId`: Unique responder identifier
+  - `responderEmail`: Responder's email address
+  - `currentLocation`: `{ latitude, longitude, accuracy, coords (GeoPoint) }`
+  - `status`: Current status (`ACTIVE`, `OFFLINE`, `BUSY`)
+  - `lastUpdated`: Server timestamp
+  - `lastLocationUpdate`: Last GPS update timestamp
 
 ---
 
@@ -748,6 +760,339 @@ x-provider-secret: your_provider_secret_key
 
 ---
 
+### Responder Location Endpoints
+
+#### POST `/api/responder/heartbeat`
+**Description**: Send a heartbeat signal to update responder's online status and optionally their location.
+
+**Request Body**:
+```json
+{
+  "responderId": "responder_id",
+  "responderEmail": "responder@firestation.com",
+  "location": {
+    "latitude": 40.7128,
+    "longitude": -74.0060,
+    "accuracy": 10
+  },
+  "status": "ACTIVE"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "timestamp": "2026-01-18T14:00:00.000Z"
+}
+```
+
+**Backend Function**: `updateResponderHeartbeat({ responderId, responderEmail, location, status })`
+- Updates responder's live location and lastSeen timestamp
+- Stores in `responderLocations` collection
+- Status can be: `ACTIVE`, `OFFLINE`, `BUSY`
+
+---
+
+#### POST `/api/responder/update-location`
+**Description**: Update responder's current GPS location for real-time tracking.
+
+**Request Body**:
+```json
+{
+  "responderId": "responder_id",
+  "responderEmail": "responder@firestation.com",
+  "location": {
+    "latitude": 40.7128,
+    "longitude": -74.0060,
+    "accuracy": 10
+  },
+  "status": "ACTIVE"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "message": "Location updated successfully",
+  "responderId": "responder_id",
+  "status": "ACTIVE"
+}
+```
+
+**Backend Operation**:
+- Creates/updates document in `responderLocations` collection
+- Stores GeoPoint for geospatial queries
+- Updates `lastLocationUpdate` timestamp
+
+---
+
+#### GET `/api/responder/update-location`
+**Description**: Retrieve a responder's current location.
+
+**Query Parameters**:
+- `responderId` or `responderEmail`: Responder identifier
+
+**Response**:
+```json
+{
+  "success": true,
+  "responder": {
+    "id": "responder_id",
+    "email": "responder@firestation.com",
+    "status": "ACTIVE",
+    "location": {
+      "latitude": 40.7128,
+      "longitude": -74.0060,
+      "accuracy": 10
+    },
+    "lastUpdated": "2026-01-18T14:00:00.000Z"
+  }
+}
+```
+
+---
+
+### Location and Emergency Routing Endpoints
+
+#### POST `/api/location`
+**Description**: Multi-action endpoint for location-based operations including finding nearest responders, assigning responders, and getting emergency routing.
+
+**Request Body** (action: `find_nearest`):
+```json
+{
+  "action": "find_nearest",
+  "location": { "lat": 40.7128, "lng": -74.0060 }
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "nearestStation": {
+    "stationId": "station123",
+    "name": "Fire Station #1",
+    "distanceKm": "2.45",
+    "distanceMiles": "1.52"
+  },
+  "alternativeStations": [...],
+  "totalStationsEvaluated": 5
+}
+```
+
+**Request Body** (action: `assign_responder`):
+```json
+{
+  "action": "assign_responder",
+  "houseId": "house123",
+  "location": { "lat": 40.7128, "lng": -74.0060 }
+}
+```
+
+**Request Body** (action: `get_routing`):
+```json
+{
+  "action": "get_routing",
+  "houseId": "house123"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "routing": {
+    "property": { "id": "house123", "address": "123 Main St", "coordinates": {...} },
+    "responder": { "id": "station123", "name": "Fire Station #1", "phone": "..." },
+    "routing": {
+      "distanceKm": "2.45",
+      "estimatedResponseTime": 5,
+      "navigationUrl": "https://www.google.com/maps/dir/...",
+      "mapUrl": "https://www.google.com/maps?q=..."
+    }
+  }
+}
+```
+
+**Request Body** (action: `reassign`):
+```json
+{
+  "action": "reassign",
+  "houseId": "house123"
+}
+```
+
+**Backend Functions Used**:
+- `findNearestResponder(location, db)`: Find closest fire station
+- `assignResponderToProperty(houseId, location, db)`: Assign and update database
+- `getEmergencyRouting(houseId, db)`: Get full routing info with ETA
+- `reassignResponder(houseId, db)`: Reassign to new nearest station
+
+---
+
+### AI Chatbot Endpoint
+
+#### POST `/api/chat`
+**Description**: Send a message to the AI-powered chatbot assistant for fire safety information.
+
+**Request Body**:
+```json
+{
+  "messages": [
+    { "role": "user", "content": "How do I add a camera?" }
+  ]
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "message": "**Camera Setup Guide**\n\nTo add a camera to your property...",
+  "intent": "camera_setup",
+  "timestamp": "2026-01-18T14:00:00.000Z"
+}
+```
+
+**Features**:
+- Local intent detection for fast responses
+- Gemini AI fallback for complex queries
+- Pre-built knowledge base for common questions
+- Supported intents: `property_registration`, `camera_setup`, `alert_system`, `gps_location`, `security_features`, `gemini_verification`, `responder_system`, `cooldown_system`, `ai_technology`, `pricing_deployment`, `troubleshooting`, `features_overview`, `general_chat`
+
+---
+
+### Additional Alert Management Endpoints
+
+#### POST `/api/alerts/cleanup-stale`
+**Description**: Manually clean up stale alerts that are blocking new detections.
+
+**Request Body**:
+```json
+{
+  "cameraId": "camera123"
+}
+```
+OR
+```json
+{
+  "alertId": "alert123"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "message": "Cleaned up 2 stale alert(s)",
+  "cleaned": 2
+}
+```
+
+**Backend Operation**:
+- If `alertId`: Deletes specific alert
+- If `cameraId`: Finds and deletes alerts older than 5 minutes with active statuses
+
+---
+
+#### POST `/api/alerts/reset-cooldown`
+**Description**: Reset all active alerts for a user (useful for demos and testing).
+
+**Request Body**:
+```json
+{
+  "ownerEmail": "owner@example.com"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "deletedCount": 3,
+  "message": "Cleared 3 alerts. System ready for demo."
+}
+```
+
+**Backend Function**: `resetCooldownForUser(ownerEmail)`
+- Clears all active cooldown/blocked alerts for user's cameras
+- Called on user login to ensure clean slate for demos
+
+---
+
+#### POST `/api/alerts/update-image`
+**Description**: Update the detection image for an active alert (called by Python service during cooldown).
+
+**Request Body**:
+```json
+{
+  "imageId": "new_uuid.jpg",
+  "cameraId": "camera123"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "alertId": "alert123",
+  "newImageUrl": "http://127.0.0.1:8000/snapshots/new_uuid.jpg"
+}
+```
+
+**Backend Function**: `updateAlertImage(alertId, newImageId)`
+- Finds active alert for camera
+- Updates detection image URL
+- Sets `lastImageUpdate` timestamp
+
+---
+
+#### POST `/api/alerts/update-images`
+**Description**: Batch update images for all active alerts (called periodically by frontend).
+
+**Request Body**: Empty `{}`
+
+**Response**:
+```json
+{
+  "success": true,
+  "updatedCount": 2,
+  "alerts": [...]
+}
+```
+
+**Backend Function**: `updateActiveAlertImages()`
+- Finds all alerts with active statuses
+- Requests fresh snapshots from Python service
+- Updates image URLs in database
+
+---
+
+#### POST `/api/alerts/delete`
+**Description**: Delete/mark an alert as responded (used by fire station providers).
+
+**Request Body**:
+```json
+{
+  "alertId": "alert123"
+}
+```
+
+**Response**:
+```json
+{
+  "success": true,
+  "message": "Alert marked as responded and deleted."
+}
+```
+
+**Backend Function**: `deleteAlert(alertId)`
+- Permanently deletes alert document from Firestore
+
+---
+
 ### System Endpoints
 
 #### GET `/api/health`
@@ -883,14 +1228,17 @@ Common HTTP status codes:
    - Returns alerts with status: PENDING, CONFIRMED, or NOTIFIED
 
 ### **API Endpoint Count**
-- **Total Endpoints**: 18
+- **Total Endpoints**: 32
 - **Authentication**: 2 endpoints
 - **House Management**: 5 endpoints  
 - **Camera Management**: 3 endpoints
 - **Monitoring Control**: 2 endpoints
-- **Alert Management**: 5 endpoints (including active alerts and snapshots)
+- **Alert Management**: 12 endpoints (trigger, cancel, confirm, verify, delete, cleanup, reset-cooldown, update-image, update-images, active, cleanup-stale, snapshots)
 - **Provider/Fire Station**: 2 endpoints
-- **System**: 1 endpoint
+- **Responder Location**: 3 endpoints (heartbeat, update-location GET/POST)
+- **Location/Routing**: 1 endpoint (multi-action)
+- **AI Chatbot**: 1 endpoint
+- **System**: 1 endpoint (health)
 
 ## Python AI Service Endpoints
 

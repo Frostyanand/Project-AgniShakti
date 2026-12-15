@@ -4,7 +4,7 @@
  */
 
 import { NextResponse } from 'next/server';
-import { db } from '@/app/firebaseAdmin';
+import { db } from '@/lib/firebase';
 import admin from 'firebase-admin';
 
 export async function POST(req) {
