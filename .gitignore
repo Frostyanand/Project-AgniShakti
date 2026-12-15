@@ -21,6 +21,7 @@ src/ai_backend/temp_videos/
 *.onnx
 *.engine
 *.mp4
+!public/uploads/dashboard_bg.mp4
 
 # Archives & Node
 *.zip

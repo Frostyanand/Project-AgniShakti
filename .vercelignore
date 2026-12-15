@@ -10,6 +10,7 @@ scripts/
 *.onnx
 *.engine
 *.mp4
+!public/uploads/dashboard_bg.mp4
 *.zip
 *-firebase-adminsdk-*.json
 .env*
