@@ -19,6 +19,9 @@ TARGET_DIR = REPO_ROOT / "src" / "ai_backend" / "models" / "active"
 LOCAL_TRAIN_DIR = REPO_ROOT / "fire-smoke_Training" / "deliverables" / "active"
 
 
+DEFAULT_GDRIVE_URL = "https://drive.google.com/file/d/1t8Q2bFq-4tDUew1JUjG7c0x5_4N2s-hb/view?usp=sharing"
+
+
 def has_models(directory: Path) -> bool:
     return (
         (directory / "detector_fp32.pt").exists()
@@ -31,7 +34,7 @@ def main() -> None:
     load_dotenv(REPO_ROOT / ".env")
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default=os.getenv("AGNI_MODELS_GDRIVE_URL", ""))
+    parser.add_argument("--url", default=os.getenv("AGNI_MODELS_GDRIVE_URL") or DEFAULT_GDRIVE_URL)
     args = parser.parse_args()
 
     if has_models(TARGET_DIR):
